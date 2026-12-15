@@ -173,8 +173,24 @@ class StateStore:
             state["updated_at"] = now_iso()
             state.setdefault("created_at", state["updated_at"])
             if os.path.exists(self.state_path):
+                # L11: only rotate into .bak when the current file is valid
+                # JSON; quarantine corrupt bytes so they cannot clobber the
+                # last GOOD backup.
+                current_ok = False
                 try:
-                    os.replace(self.state_path, self.backup_path)
+                    with open(self.state_path, "r", encoding="utf-8") as f:
+                        json.load(f)
+                    current_ok = True
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    current_ok = False
+                try:
+                    if current_ok:
+                        os.replace(self.state_path, self.backup_path)
+                    else:
+                        stamp = datetime.now(timezone.utc).strftime(
+                            "%Y%m%dT%H%M%S%f")
+                        os.replace(self.state_path,
+                                   self.state_path + f".corrupt-{stamp}")
                 except OSError:
                     pass
             tmp = self.state_path + ".tmp"
@@ -228,11 +244,12 @@ class History:
             if os.path.getsize(self.path) < HISTORY_ROTATE_BYTES:
                 return
             for gen in range(HISTORY_KEEP_GENERATIONS - 1, 0, -1):
-                src = self.path if gen == 1 else f"{self.path}.{gen}"
+                src = f"{self.path}.{gen}"
                 dst = f"{self.path}.{gen + 1}"
                 if os.path.exists(src):
                     os.replace(src, dst)
-            os.replace(self.path, self.path + ".1")
+            if os.path.exists(self.path):
+                os.replace(self.path, self.path + ".1")
         except OSError:
             pass
 

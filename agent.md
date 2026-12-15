@@ -465,6 +465,33 @@ Also: `write` auto-creates missing parent directories (convenient but
 watch for typos), and the client's HTTP timeout is derived from
 `--timeout` (no more 30s client cutoffs on long commands).
 
+## Act-with-next-frame (v2.9.3)
+
+The observe → act → verify loop in ONE round trip:
+
+    input mouse --action click --x 640 --y 400 --then shot --frame-to next.png
+    # response: drive summary + frame {id, screen, geometry, width, height,
+    #           coord_space: "frame_pixels", k, image_b64}
+    input mouse --action click --frame f7 --expect-frame f7 --x 320 --y 200 --then shot
+
+* `--then shot|observe` captures the NEXT frame after the injection and
+  returns it in the same response (shot: inline PNG; observe: OCR words +
+  text). It never prompts: the capture class must be enabled AND
+  pre-approved ('always', or 'session' with a live grant) — the Full auto
+  (drive) preset. Otherwise 403 then_requires_auto_approval (the input
+  itself DID run; only the follow-up capture refused).
+* Frame coordinates are FRAME PIXELS of the returned image. `--frame ID`
+  maps them to global logical: k = phys_width / image_width,
+  global = origin + px * k / scale. Word boxes from `--then observe` are
+  in the SAME frame-pixel space.
+* `--expect-frame ID` is the expected_version guard for the screen: 409
+  frame_stale (with current_frame) unless ID is still your LATEST frame —
+  re-capture instead of clicking blind. Frames are per-agent, last 8,
+  memory-only (a restart clears them).
+* `then` is single-screen (index or 'primary', default 'primary').
+  H5 (same release): the Spectacle subprocess runs OFF the GUI thread —
+  captures no longer freeze the disarm banner / approval ring.
+
 ## Errors you may see
 
 | Error | Meaning | What to do |

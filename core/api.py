@@ -51,7 +51,7 @@ from .constants import (
     READ_DEFAULT_BYTES, READ_LINE_COUNT_MAX_BYTES,
     SLOT_WAIT_EXEC_S, SLOT_WAIT_REQ_S,
     EXEC_WAIT_MAX_S, EXEC_RESULT_POLL_MAX_S, EXEC_JOB_KEEP, EXEC_JOB_KEEP_S,
-    MAX_SEARCH_RESULTS, OP_RING_CAP, OVERVIEW_BUDGET_DEFAULT,
+    MAX_SEARCH_RESULTS, SEARCH_TIME_BUDGET_S, OP_RING_CAP, OVERVIEW_BUDGET_DEFAULT,
     OVERVIEW_BUDGET_MAX, SESSION_LOG_DEFAULT, SESSION_LOG_MAX,
     OVERVIEW_DEPTH_MAX, OVERVIEW_DOC_HEADS_MAX, OVERVIEW_TREE_ENTRIES,
     POLICY_AUTO, POLICY_DESTRUCTIVE, POLICY_FULLAUTO, POLICY_STRICT,
@@ -70,6 +70,8 @@ from .screen import (
     validate_format, validate_max_width, validate_shot_target,
     validate_text,
 )
+from .frames import (FrameRegistry, check_expected_frame, map_frame_coords,
+                     then_frame)
 
 # ---------------------------------------------------------------------------
 # Auth: agent registry + per-IP rate limiting
@@ -102,13 +104,15 @@ class AuthRegistry:
         with self._lock:
             self._agents = list(agents)
 
-    def _prune_failures(self, ip: str) -> None:
+    def _prune_failures(self, ip: str | None = None) -> None:
+        # L13: prune EXPIRED entries for EVERY IP, not just the requester.
         now = time.monotonic()
-        stamps = [t for t in self._failures.get(ip, []) if now - t < _AUTH_WINDOW]
-        if stamps:
-            self._failures[ip] = stamps
-        else:
-            self._failures.pop(ip, None)
+        for k in list(self._failures):
+            stamps = [t for t in self._failures[k] if now - t < _AUTH_WINDOW]
+            if stamps:
+                self._failures[k] = stamps
+            else:
+                self._failures.pop(k, None)
 
     def _rate_limited(self, ip: str) -> bool:
         return len(self._failures.get(ip, [])) >= _AUTH_MAX_FAILURES
@@ -136,12 +140,16 @@ class AuthRegistry:
                     exp = agent.get("expires_at")
                     if exp:
                         try:
-                            if datetime.fromisoformat(exp) < datetime.now(timezone.utc):
-                                raise AuthError(401, "key_expired",
-                                                f"Agent '{agent['name']}' "
-                                                "key has expired.")
-                        except ValueError:
-                            pass
+                            exp_dt = datetime.fromisoformat(exp)
+                        except (ValueError, TypeError):
+                            raise AuthError(401, "key_expiry_invalid",
+                                f"Agent '{agent['name']}' has a malformed "
+                                "expires_at; refusing (fail closed).")
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                        if exp_dt < datetime.now(timezone.utc):
+                            raise AuthError(401, "key_expired",
+                                            f"Agent '{agent['name']}' key has expired.")
                     return agent
             self._failures.setdefault(ip, []).append(time.monotonic())
             self._global_failures.append(time.monotonic())
@@ -348,6 +356,11 @@ class AppContext:
         # own thread and persists the change — the server never writes
         # state.json directly.
         self.share_queue: list = []
+        # M5: serialize sandbox rebuilds (read-copy-update race).
+        self.roots_lock = threading.Lock()
+        # v2.9.3 (8.2): act-with-next-frame — the per-agent frame ring
+        # (memory-only: dies with the process, like the screen grants).
+        self.screen_frames = FrameRegistry()
         # v2.4.6: sudo password, GUI-set, MEMORY-ONLY. Never persisted to
         # state.json (it deliberately does NOT live in self.settings,
         # which build_state() writes to disk), never returned by any
@@ -369,6 +382,11 @@ class AppContext:
         self.input = None
         self.screen_drive = DriveSessions()
         self.screen_session_grants: dict = {}
+        # v2.9.0: a human disarm STAYS disarmed even under 'always'
+        # approval until the host re-arms it (GUI Screen access). Before,
+        # 'always' re-opened control on the very next op, so the red
+        # banner was a no-op in full-auto mode.
+        self.input_disarmed = False
         # Semaphores
         self._req_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         self._exec_sem = threading.BoundedSemaphore(MAX_CONCURRENT_EXEC)
@@ -702,8 +720,19 @@ _PROTECTED_NAMES = {".git"}
 
 
 def _check_protected(ctx: AppContext, path: str) -> None:
-    """Reject ops on a shared root itself or on any .git directory."""
+    """Reject ops on a shared root, .git, and anything overlapping the
+    host's own data dir in EITHER direction (C2)."""
     real = os.path.realpath(path)
+    if ctx.sandbox.is_protected(real):
+        raise OpBlocked(403, {"error": "protected_path",
+            "message": "The server's own data directory (keys, TLS key, "
+                       "audit log) is off-limits to agents."})
+    for pr in ctx.sandbox.protected:
+        if pr.startswith(real + os.sep):
+            raise OpBlocked(403, {"error": "protected_path",
+                "message": "Refusing: this directory CONTAINS the server's "
+                           "own data directory; a recursive op would reach "
+                           "the host's credentials."})
     if real in ctx.sandbox.roots:
         raise OpBlocked(403, {
             "error": "protected_path",
@@ -1066,10 +1095,12 @@ def h_events(h, ctx: AppContext, agent: dict, q: dict) -> dict:
         wait = float(q.get("wait", "25"))
     except ValueError:
         pass
-    events = ctx.events.wait(since, wait)
+    # M1: per-agent visibility; untagged host events stay global.
+    events = ctx.events.wait(since, wait, viewer=agent["name"])
+    last = max((e["seq"] for e in events), default=since)
     return {
         "events": events,
-        "last_seq": ctx.events.latest_seq(),
+        "last_seq": last,
     }
 
 
@@ -1079,6 +1110,7 @@ def h_events(h, ctx: AppContext, agent: dict, q: dict) -> dict:
 
 @route("POST", "/list")
 def h_list(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    need_perm(agent, "read")
     target = p.get("path", "")
     if not target:
         entries = [{"name": os.path.basename(r) or r, "path": r,
@@ -1106,6 +1138,7 @@ def h_list(h, ctx: AppContext, agent: dict, p: dict) -> dict:
 
 @route("POST", "/tree")
 def h_tree(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    need_perm(agent, "read")
     from .search import tree as build_tree
     roots = _agent_paths(ctx, agent)
     target = p.get("path", "")
@@ -1240,6 +1273,7 @@ def _read_line_window(path: str, size: int, s: int, e_req, numbered: bool,
 
 @route("POST", "/read")
 def h_read(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    need_perm(agent, "read")
     target = p.get("path", "")
     if not target:
         raise OpBlocked(400, {"error": "missing_field", "field": "path"})
@@ -1283,7 +1317,19 @@ def h_read(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     offset = p.get("offset")
     limit = p.get("limit")
     numbered = bool(p.get("numbered", False))
-    max_bytes = min(int(p.get("max_bytes") or MAX_READ_BYTES), MAX_READ_BYTES)
+    _mb = p.get("max_bytes")
+    if _mb is None or _mb == "":
+        max_bytes = MAX_READ_BYTES
+    else:
+        try:
+            max_bytes = int(_mb)
+        except (TypeError, ValueError):
+            raise OpBlocked(400, {"error": "bad_field", "field": "max_bytes",
+                                  "message": "max_bytes must be an integer."})
+        if max_bytes < 1:
+            raise OpBlocked(400, {"error": "bad_field", "field": "max_bytes",
+                                  "message": "max_bytes must be >= 1."})
+        max_bytes = min(max_bytes, MAX_READ_BYTES)
     # v2.8.6: the DEFAULT response is READ_DEFAULT_BYTES. A caller that
     # states a size (limit / max_bytes) or asks for raw=true gets what it
     # asked for, up to MAX_READ_BYTES; everyone else is paged.
@@ -1467,6 +1513,7 @@ def h_read(h, ctx: AppContext, agent: dict, p: dict) -> dict:
 
 @route("POST", "/stat")
 def h_stat(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    need_perm(agent, "read")
     path = resolve_for_agent(ctx, agent, p.get("path", ""))
     st = os.stat(path)
     out = {
@@ -1497,6 +1544,7 @@ def h_stat(h, ctx: AppContext, agent: dict, p: dict) -> dict:
 
 @route("POST", "/search")
 def h_search(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    need_perm(agent, "read")
     from . import search as searchmod
     query = p.get("query", "")
     name_pattern = p.get("name", "") or p.get("glob", "")
@@ -1531,11 +1579,20 @@ def h_search(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     results = {"matches": [], "truncated": False, "files_scanned": 0}
     for base in bases:
         if query:
-            res = searchmod.content_search(
-                base, query, regex=regex, glob=name_pattern or None,
-                max_results=max_results, context=context,
-                include_hidden=include_hidden,
-                protected=ctx.sandbox.protected)
+            if regex:
+                res = searchmod.content_search_budgeted(
+                    base, query, glob=name_pattern or None,
+                    max_results=max_results, context=context,
+                    include_hidden=include_hidden,
+                    protected=ctx.sandbox.protected,
+                    time_budget_s=SEARCH_TIME_BUDGET_S)
+            else:
+                res = searchmod.content_search(
+                    base, query, regex=False, glob=name_pattern or None,
+                    max_results=max_results, context=context,
+                    include_hidden=include_hidden,
+                    protected=ctx.sandbox.protected,
+                    time_budget_s=SEARCH_TIME_BUDGET_S)
         elif name_pattern:
             res = searchmod.name_search(
                 base, name_pattern, max_results=max_results,
@@ -1545,8 +1602,11 @@ def h_search(h, ctx: AppContext, agent: dict, p: dict) -> dict:
             raise OpBlocked(400, {"error": "missing_field",
                                   "field": "query or name/glob is required"})
         if "error" in res:
-            raise OpBlocked(400, res)
+            _st = 408 if res.get("error") == "regex_time_budget_exceeded" else 400
+            raise OpBlocked(_st, res)
         results["matches"].extend(res.get("matches", []))
+        if res.get("time_budget_exceeded"):
+            results["time_budget_exceeded"] = True
         results["files_scanned"] += res.get("files_scanned", 0)
         results["truncated"] = results["truncated"] or res.get("truncated", False)
         if len(results["matches"]) >= MAX_SEARCH_RESULTS:
@@ -1569,6 +1629,7 @@ _OVERVIEW_DOC_NAMES = ("README.md", "readme.md", "README", "agent.md",
 
 @route("POST", "/overview")
 def h_overview(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    need_perm(agent, "read")
     """B1: the orientation context pack — ONE call instead of the
     measured 5-call / 6.6K-token fresh-agent boot (F-B4). Returns the
     info core, a depth-capped tree with sizes, heads of README*/agent.md
@@ -1832,6 +1893,15 @@ def h_write(h, ctx: AppContext, agent: dict, p: dict) -> dict:
         maybe_gate(ctx, agent, "write",
                    f"{os.path.getsize(path) if os.path.exists(path) else 0}B -> "
                    f"{len(data)}B {path}", str(p.get("note", "")), path=path)
+        # M2: re-check the version token AFTER the approval wait too.
+        if expected:
+            current = file_version(path) if os.path.exists(path) else "0-0"
+            if current != expected:
+                raise OpBlocked(409, {"error": "version_conflict",
+                    "message": "File changed while the write waited for "
+                               "approval. Re-read and retry with the new "
+                               "version token.",
+                    "current_version": current})
 
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     _atomic_write(path, data)
@@ -1878,6 +1948,22 @@ def h_edit(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     if _policy_gates_write(ctx):
         maybe_gate(ctx, agent, "edit", f"edit {path}",
                    f"{len(ops)} op(s)", path=path)
+        # M2: re-read AFTER the approval wait; refuse loudly if file moved.
+        if not os.path.isfile(path):
+            raise OpBlocked(409, {"error": "edit_stale_snapshot",
+                "message": "The file was removed while the edit waited for "
+                           "approval. Re-read and re-issue the edit.",
+                "current_version": "0-0"})
+        fresh_version = file_version(path)
+        with open(path, "r", encoding="utf-8") as f:
+            fresh_text = f.read()
+        if fresh_text != text or (expected and fresh_version != expected):
+            raise OpBlocked(409, {"error": "edit_stale_snapshot",
+                "message": "The file changed while the edit waited for "
+                           "approval. Re-read it and re-issue the edit "
+                           "against the new content.",
+                "current_version": fresh_version})
+        text = fresh_text
 
     new_text, changes, diff = apply_edits_atomic(text, ops)
     _atomic_write(path, new_text.encode("utf-8"))
@@ -2179,6 +2265,7 @@ def _run_exec(ctx: AppContext, agent: dict, command: str, cwd: str,
     timed_out = False
     fh = None
     fh_err = None
+    proc = None
     try:
         if save:
             try:
@@ -2286,6 +2373,13 @@ def _run_exec(ctx: AppContext, agent: dict, command: str, cwd: str,
                 fh_err.close()
             except OSError:
                 pass
+        if proc is not None:
+            for pipe in (proc.stdout, proc.stderr, proc.stdin):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         ctx.exec_unregister(exec_token)
         ctx.release_exec()
 
@@ -2495,6 +2589,8 @@ def h_proc_start(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     cwd = _exec_cwd(ctx, agent, p, what="Background processes")
     ctx.op_log("OP", f"PROC START cwd={cwd} by {agent['name']} "
                      f"cmd={command!r}", agent=agent)
+    if ctx.settings.get("approval_policy") == POLICY_STRICT:
+        maybe_gate(ctx, agent, "proc_start", command[:200], command, path=cwd)
     ctx.audit(agent=agent["name"], op="proc_start", command=command[:500])
     return ctx.procs.start(command, cwd, name=p.get("name", ""),
                            sandbox=ctx.sandbox, policy=ctx.policy)
@@ -2714,8 +2810,10 @@ def _auto_approve_share(ctx: AppContext, agent: dict, real: str,
     event and a loud audit line. A scoped agent also gains the share in
     its own scope list, so the request actually helps the requester.
     """
-    ctx.sandbox = Sandbox(list(ctx.sandbox.roots) + [real],
-                          protected=ctx.sandbox.protected)
+    with ctx.roots_lock:
+        if real not in ctx.sandbox.roots:
+            ctx.sandbox = Sandbox(list(ctx.sandbox.roots) + [real],
+                                  protected=ctx.sandbox.protected)
     scope = agent.get("roots")
     if scope and real not in scope:
         scope.append(real)   # live dict: GUI + auth registry see it
@@ -2748,9 +2846,13 @@ _MOUSE_BUTTONS = ("left", "middle", "right")
 
 
 # v2.8.5: which setting holds the approval mode for each gated class.
-# screen_observe is deliberately absent: it keeps the legacy behaviour.
+# v2.9.0: screen_observe JOINED the per-class modes — before, observe had
+# no 'always' mode, so even with everything on auto-approve the first OCR
+# read after every restart still forced a human click. Now shot, observe
+# and input each honour per_shot | session | always.
 _SCREEN_APPROVAL_MODE_KEYS = {
     "screen_shot": "screen_shots_approval",
+    "screen_observe": "screen_observe_approval",
     "screen_input": "screen_input_approval",
 }
 
@@ -2819,6 +2921,40 @@ def _screen_service_or_refuse(ctx: AppContext):
 
 
 def _shot_dir(ctx: AppContext) -> str:
+    """v2.9.3 (8.6): evidence-dir hardening around the base resolver
+    (kept intact below as _shot_dir_base). The base already realpath-
+    resolves and roots-checks BEFORE makedirs; this adds (a) refusal of a
+    symlinked settings leaf (the base silently resolves it today), (b) a
+    roots RE-check AFTER makedirs to close the check->mkdir swap race,
+    (c) a real-directory assertion. Residual TOCTOU on the canonical path
+    itself is documented, not fixed (needs dirfd/openat pinning)."""
+    raw = os.path.abspath(os.path.expanduser(
+        str(ctx.settings.get("screen_shot_dir", DEFAULT_SHOT_DIR)
+            or DEFAULT_SHOT_DIR)))
+    if os.path.islink(raw):
+        raise OpBlocked(403, {
+            "error": "shot_dir_symlink",
+            "message": "screen_shot_dir must be a real directory, not a "
+                       "symlink - a symlinked evidence dir can redirect "
+                       "captures outside the sandbox. Use a real path "
+                       "inside your roots."})
+    d = _shot_dir_base(ctx)
+    if os.path.islink(d):   # 8.6a: race-only belt-and-braces on base return
+        raise OpBlocked(403, {"error": "shot_dir_symlink",
+            "message": "screen_shot_dir resolved to a symlink - refused."})
+    real = os.path.realpath(d)
+    if not os.path.isdir(real):
+        raise OpBlocked(403, {"error": "shot_dir_not_dir",
+            "message": f"screen_shot_dir {d!r} is not a directory."})
+    if not ctx.sandbox.is_path_allowed(real):
+        raise OpBlocked(403, {
+            "error": "shot_dir_outside_roots",
+            "message": "screen_shot_dir resolved outside the sandbox roots "
+                       "after creation (symlink race?) - refused."})
+    return real
+
+
+def _shot_dir_base(ctx: AppContext) -> str:
     """The evidence dir from settings, shared-roots-checked, created."""
     out_dir = str(ctx.settings.get("screen_shot_dir", DEFAULT_SHOT_DIR)
                   or DEFAULT_SHOT_DIR)
@@ -2855,6 +2991,38 @@ def _shot_targets(ctx: AppContext, p: dict) -> tuple:
                               "message": e.message,
                               **e.extra}) from None
     return screens, targets
+
+
+def _inline_image(path: str, max_width: int) -> dict:
+    """v2.9.0: a downscaled PNG of a shot, base64-inlined, so a multimodal
+    agent can SEE the screen in the same response instead of downloading
+    the file from a shared root. Optional (inline=true) to keep ordinary
+    shot responses small."""
+    try:
+        from PIL import Image
+    except ImportError:
+        raise OpBlocked(403, {
+            "error": "inline_deps_missing",
+            "message": "inline image needs Pillow on the host "
+                       "(pip install Pillow)."}) from None
+    import base64
+    import io
+    try:
+        img = Image.open(path)
+        if max_width and img.width > int(max_width):
+            h = max(1, round(img.height * int(max_width) / img.width))
+            img = img.resize((int(max_width), h))
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        data = buf.getvalue()
+    except Exception as e:
+        raise OpBlocked(500, {"error": "inline_failed",
+                              "message": f"could not encode inline image: {e}"})
+    return {"image_b64": base64.b64encode(data).decode(),
+            "image_mime": "image/png", "image_width": img.width,
+            "image_height": img.height, "image_bytes": len(data)}
 
 
 @route("POST", "/screen/list")
@@ -2913,7 +3081,17 @@ def h_screen_shot(h, ctx: AppContext, agent: dict, p: dict) -> dict:
               target=str(p.get("target")), files=len(files))
     ctx.sessions.record(agent["name"], "screen_shot",
                         f"{len(files)} file(s) -> {out_dir}", kind="read")
-    return {"files": files, "screens": screens}
+    out = {"files": files, "screens": screens}
+    if p.get("inline") and files:
+        mw = p.get("inline_max_width", 1280)
+        if (isinstance(mw, bool) or not isinstance(mw, int)
+                or not (1 <= mw <= MAX_SHOT_WIDTH)):
+            raise OpBlocked(400, {
+                "error": "inline_max_width_invalid",
+                "message": f"inline_max_width must be an integer "
+                           f"1..{MAX_SHOT_WIDTH}."})
+        out.update(_inline_image(files[0]["path"], mw))
+    return out
 
 
 @route("POST", "/screen/observe")
@@ -2960,6 +3138,10 @@ def h_screen_observe(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     by_index = {s.get("index"): s for s in screens}
     observe = []
     for f in files:
+        if f.get("screen") == "all":
+            # merged full-desktop file is redundant for OCR: every screen
+            # was already read individually with correct geometry.
+            continue
         scr = by_index.get(f.get("screen"), targets[0])
         try:
             words, text = screen_channel.ocr_words(f["path"], scr)
@@ -3054,7 +3236,14 @@ def _drive_gate(ctx: AppContext, agent: dict, summary: str) -> dict:
     log, event, Inbox note), and the op proceeds. Before 2.8.6 a cap hit
     dropped the session grant, so the agent's next request prompted again
     even though the human had chosen auto-approval."""
-    sess, reason = ctx.screen_drive.authorize(agent["name"])
+    if getattr(ctx, "input_disarmed", False):
+        raise OpBlocked(403, {
+            "error": "drive_disarmed",
+            "message": "Input injection was DISARMED by the host and stays "
+                       "disarmed even under 'always' approval. Re-arm it "
+                       "in the GUI (Security -> Screen access -> Re-arm "
+                       "input) before driving again."})
+    sess, reason = ctx.screen_drive.authorize_and_count(agent["name"])
     if reason in ("events", "time"):
         auto = _input_auto_mode(ctx, agent)
         if auto:
@@ -3076,7 +3265,7 @@ def _drive_gate(ctx: AppContext, agent: dict, summary: str) -> dict:
                 f"{max_events} events / {max_minutes:g} min. You can "
                 f"disarm me any time with the red banner.")
             ctx.events.emit("note", {"agent": agent["name"]})
-            sess, reason = ctx.screen_drive.authorize(agent["name"])
+            sess, reason = ctx.screen_drive.authorize_and_count(agent["name"])
     if reason == "no_session":
         _screen_gate(ctx, agent, "screen_input", summary)
         max_events, max_minutes = _open_drive_session(ctx, agent)
@@ -3096,7 +3285,7 @@ def _drive_gate(ctx: AppContext, agent: dict, summary: str) -> dict:
             f"{max_events} events / {max_minutes:g} min. You can disarm "
             f"me any time with the red banner.")
         ctx.events.emit("note", {"agent": agent["name"]})
-        sess, reason = ctx.screen_drive.authorize(agent["name"])
+        sess, reason = ctx.screen_drive.authorize_and_count(agent["name"])
     if reason in ("events", "time"):
         cap = ("screen_input_max_events" if reason == "events"
                else "screen_input_max_minutes")
@@ -3131,7 +3320,7 @@ def _drive_gate(ctx: AppContext, agent: dict, summary: str) -> dict:
 
 
 def _drive_response(ctx: AppContext, agent: dict, sess: dict) -> dict:
-    n = ctx.screen_drive.count(agent["name"])
+    n = sess.get("events", 0)   # L10: reserved atomically at authorize time
     return {"ok": True, "drive": {
         "agent": agent["name"], "events_used": n,
         "events_cap": sess.get("max_events"),
@@ -3163,6 +3352,18 @@ def _mouse_coords(p: dict, action: str) -> dict:
     return vals
 
 
+def _is_own_window(ctx: AppContext, wid) -> bool:
+    """Own-window test that also works with test fakes lacking the
+    method: prefer the backend's is_own_window (PID-aware on X11), fall
+    back to the registered id set."""
+    if wid is None:
+        return False
+    fn = getattr(ctx.input, "is_own_window", None)
+    if callable(fn):
+        return bool(fn(wid))
+    return wid in getattr(ctx.input, "own_window_ids", set())
+
+
 def _own_window_check(ctx: AppContext, points: list) -> None:
     """The own-window refusal: resolve the window at EVERY target point
     FIRST; a hit on the tool's own window kills the op before any
@@ -3171,13 +3372,115 @@ def _own_window_check(ctx: AppContext, points: list) -> None:
     GUI is a native Wayland window, out of XWayland's reach)."""
     for (px, py) in points:
         wid = ctx.input.window_at(px, py)
-        if wid is not None and wid in ctx.input.own_window_ids:
+        if _is_own_window(ctx, wid):
             raise OpBlocked(403, {
                 "error": "own_window_refusal",
                 "message": f"Input at ({px}, {py}) would land on "
                            f"LLMAC's own window — the tool never drives "
                            f"its own UI. Pick coordinates outside the "
                            f"host GUI."})
+
+
+@route("POST", "/clipboard")
+def h_clipboard(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    """v2.9.2 (8.4): clipboard as a first-class drive action - get | set |
+    paste. Layout-proof text (no Caps Lock / AltGr corruption). Rides the
+    input channel: OFF until input is enabled, every action drive-gated,
+    WARN-logged and counted against the drive caps. paste refuses when
+    the FOCUSED window is LLMAC's own."""
+    from .screen import clipboard_get, clipboard_set
+    _input_floor(ctx)
+    action = p.get("action", "get")
+    if action not in ("get", "set", "paste"):
+        raise OpBlocked(400, {
+            "error": "clipboard_action_invalid",
+            "message": f"unknown clipboard action {action!r} - use "
+                       f"get | set | paste."})
+    text = p.get("text")
+    if action == "set" and (not isinstance(text, str) or text == ""):
+        raise OpBlocked(400, {
+            "error": "clipboard_text_required",
+            "message": "action 'set' needs a non-empty 'text'."})
+    if action == "paste":
+        wid = ctx.input.focused_window()
+        if _is_own_window(ctx, wid):
+            raise OpBlocked(403, {
+                "error": "own_window_refusal",
+                "message": "The FOCUSED window is LLMAC's own - the tool "
+                           "never drives its own UI. Focus a different "
+                           "window first."})
+    summary = {"get": "clipboard read",
+               "set": f"clipboard set ({len(text or '')} chars)",
+               "paste": f"clipboard paste ({len(text or '')} chars)"
+               }[action]
+    sess = _drive_gate(ctx, agent, summary)
+    try:
+        if action == "get":
+            out = clipboard_get()
+        elif action == "set":
+            out = clipboard_set(text)
+        else:    # paste
+            out = {}
+            if isinstance(text, str) and text:
+                out = clipboard_set(text)
+            ctx.input.key("v", ["ctrl"])
+            out["ok"] = True
+    except ScreenError as e:
+        raise OpBlocked(e.status, {"error": e.error, "message": e.message,
+                                   **e.extra}) from None
+    ctx.op_log("WARN", f"CLIPBOARD {action.upper()} by {agent['name']}",
+               agent=agent)
+    return {**out, "drive": _drive_response(ctx, agent, sess)["drive"]}
+
+
+@route("POST", "/window/activate")
+def h_window_activate(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    """v2.9.2 (8.4): focus/raise a window by id from the observe window
+    list - the agent stops clicking coordinates merely to focus. Rides
+    the input channel; refuses LLMAC's own windows (PID-aware) and ids
+    not in the current window list."""
+    from .screen import window_list
+    _input_floor(ctx)
+    wid = p.get("id")
+    if isinstance(wid, bool) or not isinstance(wid, int):
+        raise OpBlocked(400, {
+            "error": "window_id_required",
+            "message": "id is mandatory - an integer window id from "
+                       "'screen observe' (windows list)."})
+    if _is_own_window(ctx, wid):
+        raise OpBlocked(403, {
+            "error": "own_window_refusal",
+            "message": "That window is LLMAC's own - the tool never "
+                       "drives its own UI."})
+    try:
+        windows = window_list()
+    except ScreenError as e:
+        raise OpBlocked(e.status, {"error": e.error, "message": e.message,
+                                   **e.extra}) from None
+    win = next((w for w in windows if w.get("id") == wid), None)
+    if win is None:
+        raise OpBlocked(400, {
+            "error": "window_not_found",
+            "message": f"window {wid} is not in the current window list "
+                       f"- re-run 'screen observe' and retry."})
+    fn = getattr(ctx.input, "window_activate", None)
+    if not callable(fn):
+        raise OpBlocked(403, {
+            "error": "screen_unavailable",
+            "message": "The input backend on this host cannot activate "
+                       "windows."})
+    sess = _drive_gate(ctx, agent,
+                       f"activate window {wid} "
+                       f"({win.get('title', '')[:60]!r})")
+    try:
+        fn(wid)
+    except ScreenError as e:
+        raise OpBlocked(e.status, {"error": e.error, "message": e.message,
+                                   **e.extra}) from None
+    ctx.op_log("WARN", f"WINDOW ACTIVATE {wid} by {agent['name']}",
+               agent=agent)
+    return {"ok": True, "window": win,
+            "drive": _drive_response(ctx, agent, sess)["drive"]}
 
 
 @route("POST", "/input/mouse")
@@ -3187,6 +3490,8 @@ def h_input_mouse(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     in the SAME global space screen.list/observe speak. Every event
     op-logged at WARN; bounded drive mode; OFF until enabled."""
     _input_floor(ctx)
+    check_expected_frame(ctx, agent, p)
+    map_frame_coords(ctx, agent, p)
     action = p.get("action")
     if not action:
         raise OpBlocked(400, {
@@ -3227,8 +3532,18 @@ def h_input_mouse(h, ctx: AppContext, agent: dict, p: dict) -> dict:
         elif action == "doubleclick":
             b.mouse_doubleclick(button, vals["x"], vals["y"])
         elif action == "drag":
+            kw = {}
+            for fld in ("steps", "duration_ms"):
+                v = p.get(fld)
+                if v is not None:
+                    if (isinstance(v, bool) or not isinstance(v, (int, float))
+                            or not math.isfinite(v) or v < 0):
+                        raise OpBlocked(400, {
+                            "error": "input_drag_param_invalid", "field": fld,
+                            "message": f"{fld} must be a non-negative number."})
+                    kw[fld] = v
             b.mouse_drag(button, vals["from_x"], vals["from_y"],
-                         vals["to_x"], vals["to_y"])
+                         vals["to_x"], vals["to_y"], **kw)
         else:
             b.mouse_scroll(vals["x"], vals["y"], vals["dx"], vals["dy"])
     except ScreenError as e:
@@ -3243,6 +3558,8 @@ def h_input_mouse(h, ctx: AppContext, agent: dict, p: dict) -> dict:
               button=button)
     ctx.sessions.record(agent["name"], "input_mouse",
                         f"{action} {button}", kind="write")
+    if p.get("then"):
+        resp["frame"] = then_frame(ctx, agent, p)
     return resp
 
 
@@ -3252,6 +3569,8 @@ def h_input_key(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     F5, a, ...) + optional modifiers (ctrl/shift/alt/meta, X11 mapping
     table pinned by test). Own-window check via the FOCUSED window."""
     _input_floor(ctx)
+    check_expected_frame(ctx, agent, p)
+    map_frame_coords(ctx, agent, p)
     keysym = p.get("keysym")
     if not keysym or not isinstance(keysym, str):
         raise OpBlocked(400, {
@@ -3268,8 +3587,13 @@ def h_input_key(h, ctx: AppContext, agent: dict, p: dict) -> dict:
                        f"End, Prior, Next, Left, Right, Up, Down, "
                        f"Insert, F1..F12)."})
     modifiers = p.get("modifiers", [])
-    if not isinstance(modifiers, list):
+    if modifiers is None:
         modifiers = []
+    if not isinstance(modifiers, list):
+        raise OpBlocked(400, {
+            "error": "input_modifiers_invalid",
+            "message": "modifiers must be a LIST of ctrl|shift|alt|meta "
+                       f"(got {type(modifiers).__name__})."})
     bad_mod = next((m for m in modifiers
                     if m not in MODIFIER_KEYSYMS), None)
     if bad_mod is not None:
@@ -3278,7 +3602,7 @@ def h_input_key(h, ctx: AppContext, agent: dict, p: dict) -> dict:
             "message": f"unknown modifier {bad_mod!r} — use ctrl | "
                        f"shift | alt | meta."})
     wid = ctx.input.focused_window()
-    if wid is not None and wid in ctx.input.own_window_ids:
+    if _is_own_window(ctx, wid):
         raise OpBlocked(403, {
             "error": "own_window_refusal",
             "message": "The FOCUSED window is LLMAC's own — the tool "
@@ -3303,6 +3627,8 @@ def h_input_key(h, ctx: AppContext, agent: dict, p: dict) -> dict:
               modifiers=",".join(modifiers))
     ctx.sessions.record(agent["name"], "input_key",
                         f"{keysym} {modifiers}", kind="write")
+    if p.get("then"):
+        resp["frame"] = then_frame(ctx, agent, p)
     return resp
 
 
@@ -3312,13 +3638,15 @@ def h_input_text(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     only; the FIRST unmappable character is named in the refusal
     (input_text_unsupported). No mojibake ever reaches the keyboard."""
     _input_floor(ctx)
+    check_expected_frame(ctx, agent, p)
+    map_frame_coords(ctx, agent, p)
     try:
         text = validate_text(p.get("text"))
     except ScreenError as e:
         raise OpBlocked(400, {"error": e.error, "message": e.message,
                               **e.extra}) from None
     wid = ctx.input.focused_window()
-    if wid is not None and wid in ctx.input.own_window_ids:
+    if _is_own_window(ctx, wid):
         raise OpBlocked(403, {
             "error": "own_window_refusal",
             "message": "The FOCUSED window is LLMAC's own — the tool "
@@ -3328,8 +3656,18 @@ def h_input_text(h, ctx: AppContext, agent: dict, p: dict) -> dict:
                        f"inject input: type {len(text)} chars "
                            f"({text[:40]!r}) — opens a bounded drive "
                            f"session")
+    delay_ms = p.get("delay_ms")
+    tkw = {}
+    if delay_ms is not None:
+        if (isinstance(delay_ms, bool)
+                or not isinstance(delay_ms, (int, float))
+                or not math.isfinite(delay_ms) or delay_ms < 0):
+            raise OpBlocked(400, {
+                "error": "input_delay_invalid",
+                "message": "delay_ms must be a non-negative number."})
+        tkw["delay_ms"] = delay_ms
     try:
-        ctx.input.type_text(text)
+        ctx.input.type_text(text, **tkw)
     except ScreenError as e:
         raise OpBlocked(e.status, {"error": e.error,
                                    "message": e.message}) from None
@@ -3340,6 +3678,8 @@ def h_input_text(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     ctx.audit(agent=agent["name"], op="input_text", chars=len(text))
     ctx.sessions.record(agent["name"], "input_text",
                         f"{len(text)} char(s)", kind="write")
+    if p.get("then"):
+        resp["frame"] = then_frame(ctx, agent, p)
     return resp
 
 
@@ -3574,6 +3914,7 @@ _ARCHIVE_ALWAYS_SKIP = {".git"}
 
 @route("GET", "/archive")
 def h_archive_get(h, ctx: AppContext, agent: dict, q: dict):
+    need_perm(agent, "read")
     """Stream a directory as a tar.gz archive (RawResponse).
 
     v2.3.1: over-cap directories are REFUSED with a clean error instead of
@@ -3668,10 +4009,10 @@ def h_archive_put(h, ctx: AppContext, agent: dict, p: dict) -> dict:
                               "field": "archive_b64 (the tar.gz payload, "
                                        "base64)"})
     dest = resolve_for_agent(ctx, agent, raw_path)
-    os.makedirs(dest, exist_ok=True)
     if _policy_gates_write(ctx):
         maybe_gate(ctx, agent, "archive_put",
                    f"extract {len(data)}B -> {dest}", path=dest)
+    os.makedirs(dest, exist_ok=True)
 
     def _validate_member(name: str) -> str | None:
         norm = name.replace("\\", "/")
@@ -3685,6 +4026,7 @@ def h_archive_put(h, ctx: AppContext, agent: dict, p: dict) -> dict:
 
     # Pass 1: validate every member before touching the filesystem.
     entries = 0
+    uncompressed = 0
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
         for m in tf:
             problem = _validate_member(m.name)
@@ -3701,6 +4043,11 @@ def h_archive_put(h, ctx: AppContext, agent: dict, p: dict) -> dict:
                     return ({"error": "archive_too_large",
                               "message": f"more than {MAX_ARCHIVE_ENTRIES} "
                                          "members"}, 400)
+                uncompressed += max(0, m.size)
+                if uncompressed > 512 * 1024 * 1024:
+                    return ({"error": "archive_too_large",
+                              "message": "uncompressed archive exceeds "
+                                         "512 MB"}, 400)
             target = os.path.join(dest, m.name)
             real = os.path.realpath(target)
             if not (real == dest or real.startswith(dest + os.sep)):

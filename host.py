@@ -25,6 +25,20 @@ from core.constants import (
 from core.state import set_permissive_umask
 
 
+def _valid_dirs(dirs):
+    """L9: a --dir that does not exist is a typo, not a silent no-op —
+    warn loudly per missing path instead of sharing nothing (or stale
+    persisted roots) without a word."""
+    out = []
+    for d in dirs or []:
+        if os.path.isdir(d):
+            out.append(os.path.abspath(d))
+        else:
+            print(f"WARNING: --dir {d!r} does not exist on this machine — "
+                  f"skipped (check for typos).", file=sys.stderr)
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="LLMAC v2 host")
     p.add_argument("--dir", action="append", default=[],
@@ -60,8 +74,13 @@ def main() -> int:
 
     if args.headless:
         from core.server import run_headless
+        _roots = _valid_dirs(args.dir)
+        if args.dir and not _roots:
+            print("ERROR: none of the --dir paths exist — refusing to start "
+                  "sharing nothing (fix the paths).", file=sys.stderr)
+            return 2
         return run_headless(
-            roots=[os.path.abspath(d) for d in args.dir if os.path.isdir(d)],
+            roots=_roots,
             key=args.key or "",
             host=args.host,
             port=args.port,
@@ -82,7 +101,7 @@ def main() -> int:
               file=sys.stderr)
         print("\nFalling back to headless mode.\n", file=sys.stderr)
         from core.server import run_headless
-        roots = [os.path.abspath(d) for d in args.dir if os.path.isdir(d)]
+        roots = _valid_dirs(args.dir)
         if not roots:
             from core.state import StateStore
             persisted = StateStore(args.data_dir).load()
@@ -106,8 +125,7 @@ def main() -> int:
         data_dir=args.data_dir,
         cli_overrides={
             k: v for k, v in {
-                "roots": [os.path.abspath(d) for d in args.dir
-                          if os.path.isdir(d)],
+                "roots": _valid_dirs(args.dir),
                 "key": args.key,
                 "host": args.host,
                 "port": args.port,

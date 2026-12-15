@@ -57,13 +57,27 @@ class EventBus:
         with self._lock:
             return self._next_seq - 1
 
-    def wait(self, since: int, timeout: float = 25.0) -> list:
-        """Return events with seq > since, waiting up to `timeout` seconds."""
+    def wait(self, since: int, timeout: float = 25.0,
+             viewer: str | None = None) -> list:
+        """Return events with seq > since, waiting up to `timeout` seconds.
+
+        M1: events tagged with a DIFFERENT agent (data["agent"]) are invisible
+        to `viewer`; untagged host events stay global. viewer=None (the GUI)
+        sees everything. Invisible events do not end the wait early.
+        """
         import time as _time
         deadline = _time.monotonic() + max(0.0, min(timeout, 120.0))
+
+        def _visible(e):
+            if viewer is None:
+                return True
+            owner = (e.get("data") or {}).get("agent")
+            return owner in (None, "", viewer)
+
         with self._cond:
             while True:
-                events = [e for e in self._events if e["seq"] > since]
+                events = [e for e in self._events
+                          if e["seq"] > since and _visible(e)]
                 if events:
                     return events
                 remaining = deadline - _time.monotonic()

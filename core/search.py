@@ -15,6 +15,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import time
 from typing import List, Optional
 
 from .constants import (
@@ -95,6 +96,8 @@ def _walk(root: str, include_hidden: bool = False,
         dirs, files = [], []
         for e in entries:
             try:
+                if e.is_symlink():
+                    continue
                 if e.is_dir(follow_symlinks=False):
                     dirs.append(e.name)
                 else:
@@ -118,8 +121,12 @@ def _walk(root: str, include_hidden: bool = False,
 def content_search(root: str, query: str, regex: bool = False,
                    glob: Optional[str] = None, max_results: int = 50,
                    context: int = 0, include_hidden: bool = False,
-                   protected: list = ()) -> dict:
-    """grep-like search. Returns {matches, files_scanned, truncated}."""
+                   protected: list = (), time_budget_s: float = None) -> dict:
+    """grep-like search. Returns {matches, files_scanned, truncated}.
+
+    M7: time_budget_s bounds the scan wall-clock (checked per file/line);
+    on expiry it returns partial hits with time_budget_exceeded=True.
+    """
     max_results = max(1, min(int(max_results), MAX_SEARCH_RESULTS))
     context = max(0, min(int(context), 3))
     if regex:
@@ -132,9 +139,18 @@ def content_search(root: str, query: str, regex: bool = False,
     truncated = False
     if not query:
         return {"error": "missing query"}
+    deadline = (time.monotonic() + time_budget_s) if time_budget_s else None
+
+    def _budget_hit():
+        return {"matches": matches, "files_scanned": files_scanned,
+                "truncated": True, "time_budget_exceeded": True,
+                "hint": f"Search stopped at its {time_budget_s:g}s time "
+                        f"budget; narrow the path or simplify the pattern."}
 
     for dir_path, _dirs, files, over in _walk(root, include_hidden,
                                              protected=protected):
+        if deadline and time.monotonic() > deadline:
+            return _budget_hit()
         if over:
             truncated = True
             break
@@ -151,6 +167,8 @@ def content_search(root: str, query: str, regex: bool = False,
                 continue
             files_scanned += 1
             for i, line in enumerate(lines, start=1):
+                if deadline and time.monotonic() > deadline:
+                    return _budget_hit()
                 hit = (rx.search(line) if regex else (query in line))
                 if not hit:
                     continue
@@ -272,3 +290,59 @@ def _safe_size(path: str):
         return os.path.getsize(path)
     except OSError:
         return None
+
+
+def content_search_budgeted(root: str, query: str, glob=None,
+                            max_results: int = 50, context: int = 0,
+                            include_hidden: bool = False, protected=(),
+                            time_budget_s: float = 10.0) -> dict:
+    """M7: REGEX content scan under a hard, KILLABLE time budget.
+
+    Python's re cannot be interrupted mid-match, so a catastrophic pattern
+    on one long line can hang a request thread forever. The scan runs in a
+    short-lived child interpreter that we kill on timeout; the in-process
+    deadline bounds the cooperative case. Falls back to an in-process
+    deadline-bounded scan if the child cannot be started.
+    """
+    import json as _json
+    import subprocess
+    import sys
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child = (
+        "import sys,json\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from core.search import content_search\n"
+        "a=json.load(sys.stdin)\n"
+        "r=content_search(a['root'],a['query'],regex=True,glob=a.get('glob'),"
+        "max_results=a['max_results'],context=a['context'],"
+        "include_hidden=a['include_hidden'],protected=a['protected'],"
+        "time_budget_s=a['time_budget_s'])\n"
+        "sys.stdout.write(json.dumps(r))\n"
+    )
+    args = {"root": root, "query": query, "glob": glob,
+            "max_results": max_results, "context": context,
+            "include_hidden": include_hidden, "protected": list(protected),
+            "time_budget_s": time_budget_s}
+    try:
+        proc = subprocess.run([sys.executable, "-c", child, pkg_parent],
+                              input=_json.dumps(args).encode(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=max(1.0, time_budget_s) + 3.0)
+    except subprocess.TimeoutExpired:
+        return {"error": "regex_time_budget_exceeded",
+                "message": f"The regex scan exceeded its {time_budget_s:g}s "
+                           f"time budget and was stopped. Simplify the "
+                           f"pattern (avoid nested quantifiers like (a+)+) "
+                           f"or narrow the path.",
+                "time_budget_exceeded": True}
+    except OSError:
+        proc = None
+    if proc is not None and proc.returncode == 0:
+        try:
+            return _json.loads(proc.stdout.decode() or "{}")
+        except ValueError:
+            pass
+    return content_search(root, query, regex=True, glob=glob,
+                          max_results=max_results, context=context,
+                          include_hidden=include_hidden, protected=protected,
+                          time_budget_s=time_budget_s)

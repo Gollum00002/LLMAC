@@ -27,9 +27,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _synchronized(fn):
+    # M6: guard every AgentSession mutation/read with its own reentrant lock.
+    def wrapper(self, *a, **k):
+        with self._lock:
+            return fn(self, *a, **k)
+    return wrapper
+
+
 class AgentSession:
     def __init__(self, agent: str):
         self.agent = agent
+        # M6: per-session lock (the registry lock only guards the map).
+        self._lock = threading.RLock()
         self.started_at = _now()
         self.last_seen = self.started_at
         self.ops: list = []          # capped log of {ts, op, detail}
@@ -51,6 +61,7 @@ class AgentSession:
         self._note_seq = 0
         self.notes_seen_by_human = 0
 
+    @_synchronized
     def record(self, op: str, detail: str = "", path: str = "",
                kind: str = "") -> None:
         self.last_seen = _now()
@@ -72,6 +83,7 @@ class AgentSession:
                 for k, _ in oldest:
                     del self.files[k]
 
+    @_synchronized
     def record_exec(self, command: str, rc, truncated: bool = False) -> None:
         self.execs.append({
             "ts": _now(), "command": command[:300],
@@ -80,6 +92,7 @@ class AgentSession:
         if len(self.execs) > 100:
             del self.execs[: len(self.execs) - 100]
 
+    @_synchronized
     def add_note(self, text: str) -> None:
         if len(self.notes) >= SESSION_NOTES_CAP:
             del self.notes[: len(self.notes) - SESSION_NOTES_CAP + 1]
@@ -87,15 +100,18 @@ class AgentSession:
         self.notes.append({"seq": self._note_seq, "ts": _now(),
                            "text": text[:4000]})
 
+    @_synchronized
     def unseen_notes(self) -> int:
         """Agent->human messages the human has not seen yet."""
         return max(0, self._note_seq - self.notes_seen_by_human)
 
+    @_synchronized
     def mark_notes_seen(self) -> None:
         self.notes_seen_by_human = self._note_seq
 
     # ---- v2.5.0 (ASK-001): user->agent inbox --------------------------
 
+    @_synchronized
     def add_inbox(self, text: str) -> dict:
         """Store one human->agent message; returns the stored dict."""
         self._inbox_seq += 1
@@ -106,6 +122,7 @@ class AgentSession:
         self.last_inbox_ts = msg["ts"]
         return msg
 
+    @_synchronized
     def read_inbox(self, mark: bool = True) -> dict:
         """New (unconsumed) messages: seq > inbox_seen. mark=True consumes
         them for the agent's CLI view; the transcript list is untouched
@@ -117,11 +134,13 @@ class AgentSession:
         return {"messages": msgs,
                 "unread": max(0, self._inbox_seq - self.inbox_seen)}
 
+    @_synchronized
     def unread_count(self) -> int:
         # Counts every un-consumed send, including ones the cap already
         # dropped from the transcript — the next mark absorbs them.
         return max(0, self._inbox_seq - self.inbox_seen)
 
+    @_synchronized
     def digest(self, all_notes: bool = False) -> dict:
         """A compact, context-cheap summary of the session."""
         top_files = sorted(
@@ -224,7 +243,8 @@ class SessionRegistry:
         """The merged transcript the GUI chat pane renders: agent notes +
         user inbox messages, ts-ordered, newest last."""
         s = self.get(agent)
-        items = ([{"kind": "note", **n} for n in s.notes]
-                 + [{"kind": "message", **m} for m in s.inbox])
-        items.sort(key=lambda x: (x["ts"], x.get("seq", 0)))
-        return items[-limit:]
+        with s._lock:
+            items = ([{"kind": "note", **n} for n in s.notes]
+                     + [{"kind": "message", **m} for m in s.inbox])
+            items.sort(key=lambda x: (x["ts"], x.get("seq", 0)))
+            return items[-limit:]

@@ -59,6 +59,22 @@ _PROC_LOG_WINDOW_LINES = 20000          # line cap kept per slice (was: silent)
                                           # truncation — v2.4.7 makes it visible
 
 
+def _adopt_identity_ok(pid, command) -> bool:
+    """H10: verify a persisted os_pid still looks like our command before
+    re-adopting it (the OS may have recycled the PID after a restart)."""
+    if os.name != "posix" or not pid:
+        return True
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cl = fh.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+    except OSError:
+        return False
+    toks = [t for t in (command or "").split() if len(t) > 3]
+    if not toks:
+        return False
+    return any(t in cl for t in toks)
+
+
 def _pid_alive(pid: int) -> bool:
     """Liveness for ANY pid, not just our children."""
     if pid is None or pid <= 0:
@@ -274,12 +290,13 @@ class ProcessManager:
                             os_pid=meta.get("os_pid"),
                             reattached=True)
             info.returncode = meta.get("returncode")
-            if info.returncode is None and _pid_alive(info.os_pid):
+            if (info.returncode is None and _pid_alive(info.os_pid)
+                    and _adopt_identity_ok(info.os_pid, info.command)):
                 self._procs[info.id] = info
                 # Exit watcher for a proc we no longer own: poll liveness.
                 threading.Thread(target=self._watch_adopted,
                                  args=(info,), daemon=True).start()
-            elif info.returncode is None and not _pid_alive(info.os_pid):
+            elif info.returncode is None:
                 # Died with the machine/server without a recorded exit —
                 # keep it listed (honest 'exited, rc unknown') + prune later.
                 info.returncode = -1

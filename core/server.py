@@ -415,6 +415,24 @@ def run_headless(roots: list, key: str, host: Optional[str], port: Optional[int]
 
     ctx = build_context(state_store, merged_roots, agents, settings, history)
 
+    # v2.9.0: headless vision + input. The GUI is no longer required for
+    # the screen channel: a Qt-free capture service (X11 GetImage / KDE
+    # spectacle CLI) and the XTest input backend are installed when
+    # reachable. Every gate still applies (enabled flags, per-class
+    # approvals, drive caps, human disarm). None when unreachable -> ops
+    # refuse screen_unavailable, never a silent no-op.
+    try:
+        from .screen import make_input_backend, make_screen_service
+        ctx.input = make_input_backend()
+        ctx.screen = make_screen_service()
+        if ctx.screen is not None:
+            print(f"Screen channel: headless capture "
+                  f"({getattr(ctx.screen, 'mode', '?')})", file=sys.stderr)
+        if ctx.input is not None:
+            print(f"Input backend: {ctx.input.name}", file=sys.stderr)
+    except Exception as e:
+        print(f"WARNING: screen channel init failed: {e}", file=sys.stderr)
+
     try:
         srv = make_server(merged_host, merged_port, ctx, cert, keyf)
     except OSError as e:
@@ -474,7 +492,8 @@ def run_headless(roots: list, key: str, host: Optional[str], port: Optional[int]
     print(f"Exec:         {'ENABLED' if settings.get('allow_exec') else 'disabled'}")
     print(f"Approvals:    {settings['approval_policy']}")
     for a in agents:
-        print(f"Agent:        {a['name']}  key={a['key']}")
+        print(f"Agent:        {a['name']}  key_fp={key_fingerprint(a['key'])}"
+              f"  (full key in {data_dir}/state.json, chmod 600)")
     print()
     print("Press Ctrl+C to stop.")
     print("=" * 64)

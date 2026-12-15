@@ -68,7 +68,7 @@ from core.transcript import (
 )
 from core.screen import (
     ScreenError, crop_rect, make_input_backend, shot_filename,
-    xi2_disarm_listener,
+    spectacle_png, unique_path, xi2_disarm_listener,
 )
 from core.server import (
     build_context, build_prompt_text, fetch_public_ip, make_server,
@@ -196,12 +196,27 @@ def apply_theme(app: QApplication, data_dir: str = "") -> None:
 
 _QSS_TEMPLATE = """
 * { outline: none; }
-QMainWindow, QDialog, QWidget {
+/* v2.9.2 UI fix: the canvas color belongs to TOP-LEVEL windows only.
+   The old `QMainWindow, QDialog, QWidget` rule matched EVERY widget —
+   every QLabel and layout container painted its own darker #0b0e14
+   rectangle on the #121722 cards (the "cut-off boxes" report).
+   Containers and labels are transparent now; the surface beneath shows
+   through, cards keep their elevation, wells get rounded corners. */
+QMainWindow, QDialog {
     background-color: #0b0e14;
     color: #dbe3f0;
     font-family: 'Segoe UI', 'Noto Sans', 'Ubuntu', 'Sans';
     font-size: 10pt;
 }
+QWidget {
+    background: transparent;
+    color: #dbe3f0;
+    font-family: 'Segoe UI', 'Noto Sans', 'Ubuntu', 'Sans';
+    font-size: 10pt;
+}
+QLabel { background: transparent; border: none; }
+QScrollArea { border: none; background: transparent; }
+QScrollArea > QWidget#qt_scrollarea_viewport { background: transparent; }
 
 /* ---- cards: elevation, not frames ------------------------------------ */
 QFrame[card="true"] {
@@ -324,7 +339,8 @@ QComboBox QAbstractItemView::item {
    recessed background IS the control boundary, no 1px frames) ------------- */
 QListWidget, QTableWidget, QPlainTextEdit, QTextEdit {
     background-color: #0a0d13;
-    border: none;
+    border: 1px solid rgba(255,255,255,0.05);
+    border-radius: 8px;
     color: #dbe3f0;
     selection-background-color: rgba(124,140,248,0.45);
     selection-color: #ffffff;
@@ -616,7 +632,26 @@ class QtScreenService:
         payload = {"targets": [dict(t) for t in targets], "fmt": fmt,
                    "quality": quality, "max_width": max_width}
         try:
-            blobs = self._caller.call(lambda: self._capture_qt(payload))
+            if self._platform() == "wayland" and self._is_kde():
+                # H5 (v2.9.3): the slow Spectacle subprocess runs HERE,
+                # on the calling (server) thread — only the fast crop +
+                # encode hops to the GUI main thread. Before, the whole
+                # capture rode the bridge: a 60 s Spectacle froze the
+                # banner/approval ring and could outlive the bridge
+                # timeout (the capture discarded after the fact).
+                # (_platform() is a static string read — safe off-thread.)
+                tmp = spectacle_png()
+                try:
+                    blobs = self._caller.call(
+                        lambda: self._crop_spectacle(payload, tmp))
+                finally:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            else:
+                blobs = self._caller.call(lambda: self._capture_qt(payload),
+                                          timeout=75.0)
         except ScreenError:
             raise
         except Exception as e:
@@ -627,7 +662,7 @@ class QtScreenService:
         files = []
         for (index, data, w, h, geom) in blobs:
             fname = shot_filename(index, when, fmt)
-            path = os.path.join(out_dir, fname)
+            path = unique_path(os.path.join(out_dir, fname))
             with open(path, "wb") as f:
                 f.write(data)
             files.append({
@@ -679,9 +714,6 @@ class QtScreenService:
         return img
 
     def _capture_qt(self, payload):
-        fmt = payload["fmt"]
-        quality = payload["quality"]
-        max_width = payload["max_width"]
         platform = self._platform()
         if platform in ("", "xcb", "windows", "winrt", "direct2d"):
             pairs = self._grab_native(payload["targets"])
@@ -700,6 +732,15 @@ class QtScreenService:
                 "screen_capture_unsupported",
                 f"the {platform!r} Qt platform has no capture path in "
                 f"v1.", status=403)
+        return self._finish_pairs(payload, pairs, merged)
+
+    def _finish_pairs(self, payload, pairs, merged):
+        """Shared post-processing (both Spectacle entry points): per-target
+        scale + encode, plus the merged 'all' evidence record when >1
+        target. Identical to the pre-H5 _capture_qt tail."""
+        fmt = payload["fmt"]
+        quality = payload["quality"]
+        max_width = payload["max_width"]
         out = []
         for (t, img) in pairs:
             img = self._scale(img, max_width)
@@ -713,16 +754,58 @@ class QtScreenService:
                         [0, 0, merged.width(), merged.height()]))
         return out
 
+    def _crop_full(self, full, targets):
+        """Per-screen crop of the merged Spectacle image (crop_rect:
+        logical geometry x scale = physical pixels). The merged image's
+        origin is the union top-left of ALL screens — subtract it so
+        negative-coordinate monitors crop the right pixels (v2.9.0)."""
+        qs = QGuiApplication.screens()
+        ox = min(s.geometry().x() for s in qs) if qs else 0
+        oy = min(s.geometry().y() for s in qs) if qs else 0
+        pairs = []
+        for t in targets:
+            x, y, w, h = crop_rect(t, origin=(ox, oy))
+            x = max(0, x)
+            y = max(0, y)
+            w = max(1, min(w, full.width() - x))
+            h = max(1, min(h, full.height() - y))
+            pairs.append((t, full.copy(x, y, w, h)))
+        return pairs
+
+    def _crop_spectacle(self, payload, tmp):
+        """H5: the GUI-thread TAIL of the Spectacle path — load the PNG
+        the server thread already captured, crop per target, then the
+        same scale/encode as _capture_qt (shared _finish_pairs)."""
+        full = QImage(tmp)
+        if full.isNull():
+            raise ScreenError(
+                "shot_failed",
+                "Spectacle produced no readable image.",
+                status=500)
+        pairs = self._crop_full(full, payload["targets"])
+        return self._finish_pairs(payload, pairs, merged=full)
+
     def _grab_native(self, targets):
         screens = QGuiApplication.screens()
         out = []
         for t in targets:
             idx = int(t["index"])
-            if idx >= len(screens):
+            # L8: a hot-plug reorder between the target snapshot and this
+            # grab must not silently capture a different monitor. Resolve
+            # by the stable screen NAME first; the index is only a
+            # fallback when the name is gone or absent.
+            scr = None
+            name = t.get("name")
+            if name:
+                scr = next((s for s in screens if s.name() == name), None)
+            if scr is None and idx < len(screens):
+                scr = screens[idx]
+            if scr is None:
                 raise ScreenError(
                     "screen_not_found",
-                    f"screen {idx} vanished mid-capture.", status=400)
-            pm = screens[idx].grabWindow(0)
+                    f"screen {idx} ({name or '?'}) vanished mid-capture — "
+                    f"re-list screens and retry.", status=400)
+            pm = scr.grabWindow(0)
             if pm.isNull():
                 raise ScreenError(
                     "shot_failed",
@@ -732,37 +815,20 @@ class QtScreenService:
         return out
 
     def _grab_spectacle(self, targets):
-        """Merged full-desktop PNG via Spectacle, then per-screen crop
-        (crop_rect: logical geometry x scale = physical pixels)."""
-        fd, tmp = tempfile.mkstemp(suffix=".png",
-                                   prefix="llmac-shot-")
-        os.close(fd)
+        """Merged full-desktop PNG via Spectacle, then per-screen crop.
+        H5: the subprocess itself lives in core.screen.spectacle_png
+        (shared with the off-thread capture path and the headless
+        service); this direct entry point stays for inline/acceptance
+        use on the GUI thread."""
+        tmp = spectacle_png()
         try:
-            cp = subprocess.run(
-                ["spectacle", "-b", "-n", "-f", "-o", tmp],
-                capture_output=True, timeout=60)
-            if cp.returncode != 0 or not os.path.getsize(tmp):
-                raise ScreenError(
-                    "screen_capture_unsupported",
-                    "Spectacle failed (rc="
-                    f"{cp.returncode}): "
-                    f"{cp.stderr.decode('utf-8', 'replace')[:200]}",
-                    status=403)
             full = QImage(tmp)
             if full.isNull():
                 raise ScreenError(
                     "shot_failed",
                     "Spectacle produced no readable image.",
                     status=500)
-            out = []
-            for t in targets:
-                x, y, w, h = crop_rect(t)
-                x = max(0, x)
-                y = max(0, y)
-                w = max(1, min(w, full.width() - x))
-                h = max(1, min(h, full.height() - y))
-                out.append((t, full.copy(x, y, w, h)))
-            return out, full
+            return self._crop_full(full, targets), full
         finally:
             try:
                 os.unlink(tmp)
@@ -938,6 +1004,7 @@ class HostWindow(QMainWindow):
         self.settings.setdefault("screen_observe_enabled", False)
         self.settings.setdefault("screen_input_enabled", False)
         self.settings.setdefault("screen_shots_approval", "per_shot")
+        self.settings.setdefault("screen_observe_approval", "per_shot")
         self.settings.setdefault("screen_input_approval", "per_shot")
         self.settings.setdefault("screen_input_auto_renew", True)
         self.settings.setdefault("screen_shot_dir", DEFAULT_SHOT_DIR)
@@ -1747,6 +1814,8 @@ class HostWindow(QMainWindow):
         mrow = QHBoxLayout()
         self.screen_approval_combos = {}
         for label, key in (("Screenshot approval:", "screen_shots_approval"),
+                           ("Observe (OCR) approval:",
+                            "screen_observe_approval"),
                            ("Input injection approval:",
                             "screen_input_approval")):
             mrow.addWidget(QLabel(label))
@@ -1765,6 +1834,22 @@ class HostWindow(QMainWindow):
             mrow.addWidget(combo)
         mrow.addStretch()
         cv2.addLayout(mrow)
+        # v2.9.2 (8.3): one coherent full-auto preset - collapses the
+        # six scattered decisions into one click. The individual switches
+        # above stay for partial setups and for reverting.
+        prow = QHBoxLayout()
+        self.full_auto_btn = QPushButton("⚡ Full auto (drive)")
+        self.full_auto_btn.setProperty("variant", "primary")
+        self.full_auto_btn.setToolTip(
+            "Enable screenshots + observe + input, set all three approval "
+            "modes to 'Always approve' and arm auto-renewal - one click "
+            "instead of six switches. The disarm banner, the forced "
+            "[INPUT CONTROL] inbox notices, the WARN op-log and the drive "
+            "caps all stay in force.")
+        self.full_auto_btn.clicked.connect(self._apply_full_auto_preset)
+        prow.addWidget(self.full_auto_btn)
+        prow.addStretch()
+        cv2.addLayout(prow)
         self.screen_input_warn = QLabel(
             "Injected input reaches XWayland clients (games, Steam, "
             "Proton) — NOT native Wayland windows in v1. Drive "
@@ -1822,6 +1907,14 @@ class HostWindow(QMainWindow):
             lambda on: self._save_screen_setting(
                 "screen_input_auto_renew", bool(on)))
         cv2.addWidget(self.screen_input_renew_check)
+        # v2.9.0: re-arm a human disarm (disarm now persists under 'always')
+        self.screen_rearm_btn = QPushButton("Re-arm input injection")
+        self.screen_rearm_btn.setToolTip(
+            "Clear a human disarm so input injection can run again. A "
+            "disarm persists even under 'Always approve' until you click "
+            "this (or toggle input injection off/on).")
+        self.screen_rearm_btn.clicked.connect(self._rearm_input)
+        cv2.addWidget(self.screen_rearm_btn)
         sdesc = QLabel(
             "Approval mode per class: Ask each time (default), Ask once "
             "per session (first approval covers that agent until the app "
@@ -2550,6 +2643,16 @@ class HostWindow(QMainWindow):
             n = self.ctx.procs.stop_all()
             if n:
                 self._log(f"Stopped {n} background process(es).")
+            # M13: drive state dies with the server (ctx reused across
+            # stop/start, so sessions/grants would otherwise auto-resume).
+            closed = self.ctx.screen_drive.close_all()
+            self.ctx.screen_session_grants.pop("screen_input", None)
+            if closed:
+                self._log(f"Closed {closed} drive session(s) on server "
+                          f"stop.", "WARN")
+            banner = getattr(self, "_drive_banner", None)
+            if banner is not None and banner.isVisible():
+                banner.hide()
         # v2.8.3: bounded stop — never freeze the GUI thread on shutdown().
         clean = stop_server(self.server)
         self.server = None
@@ -3257,18 +3360,23 @@ class HostWindow(QMainWindow):
         # again). 'Always approve' is a standing setting - change it in
         # the Security tab to stop an agent for good.
         self.ctx.screen_session_grants.pop("screen_input", None)
+        # v2.9.0: disarm STAYS disarmed even under 'always' approval until
+        # the host re-arms (Screen access -> Re-arm input). Before, 'always'
+        # re-opened control on the next op, making the banner a no-op.
+        self.ctx.input_disarmed = True
         self.ctx.op_log("WARN", f"DRIVE DISARMED — {n} session(s) "
                                 f"closed from the host GUI")
         self._log(f"Drive session DISARMED ({n} closed).", "WARN")
-        banner = getattr(self, "_drive_banner", None)
-        if banner is not None and banner.isVisible():
-            if threading.current_thread() is threading.main_thread():
+        # L12: isVisible()/hide() are GUI-thread-only; marshal the whole
+        # banner update to the main thread (inline when already there).
+        def _hide_banner():
+            banner = getattr(self, "_drive_banner", None)
+            if banner is not None and banner.isVisible():
                 banner.hide()
-            else:
-                try:
-                    self._mt_caller.call(banner.hide)
-                except Exception:
-                    pass
+        try:
+            self._mt_caller.call(_hide_banner)
+        except Exception:
+            pass
 
     def _approve_selected_session(self) -> None:
         """v2.7.0: 'Approve for this session' — the screen-class grant
@@ -3305,6 +3413,7 @@ class HostWindow(QMainWindow):
         cleanly (switching to 'Ask each time' really asks each time)."""
         self._save_screen_setting(key, mode)
         op = {"screen_shots_approval": "screen_shot",
+              "screen_observe_approval": "screen_observe",
               "screen_input_approval": "screen_input"}.get(key)
         if op and self.ctx is not None:
             self.ctx.screen_session_grants.pop(op, None)
@@ -3315,13 +3424,82 @@ class HostWindow(QMainWindow):
                          "Inbox" if op == "screen_input" else "")
                       + ").", "WARN")
 
+    def _apply_full_auto_preset(self) -> None:
+        """v2.9.2 (8.3): Full auto (drive) - one click arms the whole
+        vision+input channel: shots/observe/input ON, all three approval
+        modes 'always', auto-renew ON. Applies the bundle atomically (one
+        persisted save), syncs the widgets without re-firing their
+        handlers, re-arms a human disarm (this IS an explicit human
+        action) and logs the guarantees that stay in force."""
+        from core.screen import full_auto_settings
+        bundle = full_auto_settings()
+        self.settings.update(bundle)
+        self._save_state(event_type="full_auto_preset",
+                         payload=dict(bundle))
+        for check, key in ((self.screen_shots_check,
+                            "screen_shots_enabled"),
+                           (self.screen_observe_check,
+                            "screen_observe_enabled"),
+                           (self.screen_input_check,
+                            "screen_input_enabled")):
+            check.blockSignals(True)
+            check.setChecked(bool(bundle[key]))
+            check.blockSignals(False)
+        for key, combo in self.screen_approval_combos.items():
+            combo.blockSignals(True)
+            idx = combo.findData(bundle[key])
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+        # sync the auto-renew checkbox whatever it is named
+        for attr in dir(self):
+            if "renew" in attr.lower():
+                w = getattr(self, attr, None)
+                if isinstance(w, QCheckBox):
+                    w.blockSignals(True)
+                    w.setChecked(True)
+                    w.blockSignals(False)
+        self.screen_input_warn.setVisible(True)
+        if self.ctx is not None:
+            self.ctx.input_disarmed = False
+        self._log("FULL AUTO (drive) preset applied - shots + observe + "
+                  "input ON, all approvals 'always', auto-renew armed. "
+                  "The red banner still disarms in one click, every event "
+                  "is WARN-logged, and [INPUT CONTROL] inbox notices stay "
+                  "forced.", "WARN")
+
     def _on_screen_input_toggled(self, on: bool) -> None:
         self._save_screen_setting("screen_input_enabled", bool(on))
         self.screen_input_warn.setVisible(bool(on))
+        if self.ctx is not None:
+            # re-enabling input re-arms a previous human disarm
+            self.ctx.input_disarmed = False
+            if not on:
+                # M13: OFF kills every live drive session + revokes the
+                # until-restart input grant (no silent resume on re-enable).
+                closed = self.ctx.screen_drive.close_all()
+                self.ctx.screen_session_grants.pop("screen_input", None)
+                banner = getattr(self, "_drive_banner", None)
+                if banner is not None and banner.isVisible():
+                    banner.hide()
+                if closed:
+                    self._log(f"Input disabled — closed {closed} drive "
+                              f"session(s) and revoked the input grant.",
+                              "WARN")
         if on:
             self._log("INPUT INJECTION ENABLED — drive sessions are "
                       "capped, banner'd and op-logged; OFF again the "
                       "moment you untick this.", "WARN")
+
+    def _rearm_input(self) -> None:
+        """v2.9.0: clear a human disarm. Disarm persists even under
+        'Always approve' until the host explicitly re-arms here."""
+        if self.ctx is None:
+            return
+        was = getattr(self.ctx, "input_disarmed", False)
+        self.ctx.input_disarmed = False
+        self._log("Input injection RE-ARMED by the host."
+                  + ("" if was else " (was not disarmed.)"), "OK")
 
     def _shot_dir_edited(self) -> None:
         d = self.screen_shot_dir_edit.text().strip()
@@ -3628,14 +3806,25 @@ class HostWindow(QMainWindow):
         self.public_ip = None
         self._update_public_addr_display()
         self._log("Fetching public IP...")
-        if self._ip_worker is not None and self._ip_worker.isRunning():
-            self._ip_worker.quit()
-            self._ip_worker.wait(1000)
+        # L7: IPFetchWorker.run() has no event loop — quit() was a no-op
+        # and wait(1000) just burned a second; a stale fetch could still
+        # land and overwrite a fresh one. Detach the old worker's signal
+        # and gate results on a generation token instead.
+        self._ip_gen = getattr(self, "_ip_gen", 0) + 1
+        gen = self._ip_gen
+        if self._ip_worker is not None:
+            try:
+                self._ip_worker.ip_fetched.disconnect(self._on_ip_fetched)
+            except (TypeError, RuntimeError):
+                pass
         self._ip_worker = IPFetchWorker()
-        self._ip_worker.ip_fetched.connect(self._on_ip_fetched)
+        self._ip_worker.ip_fetched.connect(
+            lambda ip, g=gen: self._on_ip_fetched(ip, g))
         self._ip_worker.start()
 
-    def _on_ip_fetched(self, ip: str) -> None:
+    def _on_ip_fetched(self, ip: str, gen: int = None) -> None:
+        if gen is not None and gen != getattr(self, "_ip_gen", 0):
+            return              # stale fetch — a newer request superseded it
         self.public_ip = ip if ip else None
         if ip:
             self._log(f"Public IP resolved: {ip}")

@@ -66,6 +66,7 @@ import json
 import os
 import re
 import select
+import shlex
 import socket
 import ssl
 import sys
@@ -81,7 +82,7 @@ try:
     # elsewhere, but guarded here it keeps --version honest forever).
     from core.constants import LLMAC_VERSION as VERSION
 except ImportError:
-    VERSION = "2.8.4"   # standalone release-file fallback — keep in sync
+    VERSION = "2.9.3"   # standalone release-file fallback — keep in sync
 CONNECTIONS_FILE = os.path.join(
     os.path.expanduser("~"), ".llmac", "connections.json")
 # v2.8.3: TCP connect + TLS handshake deadline (seconds), independent of
@@ -160,6 +161,26 @@ def _now() -> str:
 # ---------------------------------------------------------------------------
 # Transport
 # ---------------------------------------------------------------------------
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Verify the pinned cert fingerprint INSIDE the handshake on every
+    data connection (C1), not only the probe."""
+    def __init__(self, host, port, context, timeout, expected_fp):
+        super().__init__(host, port, context=context, timeout=timeout)
+        self._expected_fp = (expected_fp or "").strip()
+    def connect(self):
+        super().connect()
+        if self._expected_fp:
+            der = self.sock.getpeercert(binary_form=True)
+            live = hashlib.sha256(der).hexdigest()
+            want = self._expected_fp
+            if want.upper().startswith("SHA256:"):
+                want = want[7:]
+            if live.lower() != want.lower():
+                self.close()
+                raise ssl.SSLError("certificate fingerprint mismatch: "
+                                   f"pinned {self._expected_fp}, live SHA256:{live}")
+
 
 class Client:
     def __init__(self, host: str, port: int, key: str, tls: bool = True,
@@ -276,12 +297,16 @@ class Client:
             ready, _, _ = select.select([sock], [], [], 0)
             if not ready:
                 return None
-            old = sock.gettimeout()
-            sock.settimeout(0)
+            # M15: SSLSocket.recv refuses non-zero flags (MSG_PEEK raises
+            # ValueError), which made the TLS tap a silent no-op. Peek the
+            # KERNEL buffer through a duplicated fd instead — works for
+            # plain and TLS alike and never consumes the stream.
+            probe = socket.socket(fileno=os.dup(sock.fileno()))
             try:
-                peek = sock.recv(1, socket.MSG_PEEK)
+                probe.settimeout(0)
+                peek = probe.recv(1, socket.MSG_PEEK)
             finally:
-                sock.settimeout(old)
+                probe.close()
             return 0 if peek == b"" else 1
         except (OSError, ValueError):
             return None
@@ -306,8 +331,8 @@ class Client:
         host = self.base.split("//", 1)[1].rsplit(":", 1)[0]
         port = int(self.base.rsplit(":", 1)[1])
         if self.scheme == "https":
-            return http.client.HTTPSConnection(
-                host, port, context=self._ctx, timeout=timeout)
+            return _PinnedHTTPSConnection(
+                host, port, self._ctx, timeout, self.fp)
         return http.client.HTTPConnection(host, port, timeout=timeout)
 
     def _enforce_inbox_notice(self, resp, path: str) -> None:
@@ -372,7 +397,19 @@ class Client:
             if raw:
                 return data, resp.status
             if "gzip" in (resp.getheader("Content-Encoding") or "").lower():
-                data = gzip.decompress(data)
+                # L6: a corrupt gzip body obeys the connection_failed
+                # contract (drop + retry), never a raw traceback
+                # (zlib.error/EOFError are not OSError).
+                try:
+                    data = gzip.decompress(data)
+                except Exception:
+                    try:
+                        if self._conn is not None:
+                            self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    return None, 0
             try:
                 return json.loads(data.decode("utf-8") or "{}"), resp.status
             except json.JSONDecodeError:
@@ -394,10 +431,12 @@ class Client:
         body = b"" if payload is None else json.dumps(payload).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {self.key}",
-            "Accept-Encoding": "gzip",   # compressed responses (v2.3)
             "Content-Type": "application/json",
             "Content-Length": str(len(body)),
         }
+        if not raw:
+            # L6: raw paths never decompress — don't advertise gzip there.
+            headers["Accept-Encoding"] = "gzip"   # compressed responses (v2.3)
         deadline = time.monotonic() + max(0.0, self.retry_seconds)
         stale_retry = True    # one free retry when a REUSED socket died
         mid_session = False   # v2.4.4: did a live connection die on us?
@@ -640,8 +679,17 @@ def _client_from_args(args) -> Client:
     host = (getattr(args, "host", None)
             or os.environ.get("LLMAC_HOST") or os.environ.get("LDB_HOST")
             or saved.get("host"))
-    port = (getattr(args, "port", None)
-            or int(os.environ.get("LLMAC_PORT") or os.environ.get("LDB_PORT") or 0)
+    # L5: a non-numeric LLMAC_PORT must produce the structured ERROR
+    # line, not a raw traceback.
+    try:
+        _env_port = int(os.environ.get("LLMAC_PORT")
+                        or os.environ.get("LDB_PORT") or 0)
+    except ValueError:
+        _bad = os.environ.get("LLMAC_PORT") or os.environ.get("LDB_PORT")
+        print(f"ERROR: invalid port {_bad!r} in LLMAC_PORT/LDB_PORT "
+              f"(expected an integer 1-65535)", file=sys.stderr)
+        sys.exit(2)
+    port = (getattr(args, "port", None) or _env_port
             or saved.get("port") or DEFAULT_PORT)
     key = (getattr(args, "key", None)
            or os.environ.get("LLMAC_KEY") or os.environ.get("LDB_KEY")
@@ -926,8 +974,9 @@ def cmd_read(args) -> int:
             except BrokenPipeError:
                 pass
         if resp.get("more") and resp.get("next_offset"):
+            # M16: continue with --find-hex on the SAME byte pattern.
             print(f"[hit cap reached — more may exist; continue with "
-                  f"--find-{fd.get('kind')} '{fd.get('pattern_hex', '')}' "
+                  f"--find-hex '{fd.get('pattern_hex', '')}' "
                   f"--offset {resp['next_offset']}]", file=sys.stderr)
         return 0
     if resp.get("hex"):
@@ -952,6 +1001,8 @@ def cmd_read(args) -> int:
     if resp.get("binary"):
         data = base64.b64decode(resp["content_b64"])
         out = args.to if args.to else None
+        if out == "-":          # explicit '-' = stdout (W6 for binary too)
+            out = None
         if out:
             os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
             with open(out, "wb") as f:
@@ -1235,9 +1286,73 @@ def cmd_cp(args) -> int:
 
 
 def cmd_download(args) -> int:
-    """Download a remote file to a local path (binary-safe)."""
+    """Download a remote file to a local path (binary-safe).
+
+    M14: a download is a TRANSFER, not a read. It pages past the host's
+    per-call cap (MAX_READ_BYTES) until the whole file lands, and '-'
+    streams raw bytes to stdout instead of creating a file named '-'.
+    --offset/--limit request a partial slice; --lines keeps line rendering.
+    """
     args.to = args.to or "-"
-    return cmd_read(args)
+    if getattr(args, "lines", None):
+        return cmd_read(args)
+    c = _client_from_args(args)
+    to = args.to
+    offset = int(getattr(args, "offset", None) or 0)
+    limit = getattr(args, "limit", None)
+    limit = int(limit) if limit is not None else None
+    chunk_size = 4 * 1024 * 1024
+    fh = None
+    wrote = 0
+    version = None
+    size = None
+    try:
+        if to != "-":
+            os.makedirs(os.path.dirname(os.path.abspath(to)), exist_ok=True)
+            fh = open(to, "wb")
+        while True:
+            want = chunk_size
+            if limit is not None:
+                remaining = limit - wrote
+                if remaining <= 0:
+                    break
+                want = min(want, remaining)
+            payload = {"path": args.path, "raw": True,
+                       "offset": offset, "max_bytes": want}
+            resp, status = c.post("/read", payload)
+            if status == 0:
+                return _err(resp.get("message", "connection failed"), 3)
+            if "error" in resp:
+                return _err_from_resp(resp)
+            if resp.get("content_b64") is not None:
+                chunk = base64.b64decode(resp["content_b64"])
+            else:
+                chunk = (resp.get("content") or "").encode("utf-8")
+            if version is None:
+                version = resp.get("version")
+                size = resp.get("size")
+            elif resp.get("version") != version:
+                return _err("download_file_changed: the file changed on the "
+                            "host mid-transfer; the partial output is not a "
+                            "consistent snapshot — re-run the download", 3)
+            if chunk:
+                if fh is not None:
+                    fh.write(chunk)
+                else:
+                    sys.stdout.buffer.write(chunk)
+                wrote += len(chunk)
+            if resp.get("truncated") and resp.get("next_offset"):
+                offset = resp["next_offset"]
+                continue
+            break
+    finally:
+        if fh is not None:
+            fh.close()
+    if to != "-":
+        print(f"wrote {wrote} B -> {to}"
+              + (f" (of {size} B)" if size is not None and wrote != size
+                 else ""))
+    return 0
 
 
 def cmd_upload(args) -> int:
@@ -1388,7 +1503,14 @@ def cmd_run(args) -> int:
         except SystemExit as e:            # argparse usage errors (exit 2)
             rc = int(e.code or 2)
         done += 1
-        if rc != 0:
+        if rc == 75:
+            # L2: EX_TEMPFAIL = the exec DETACHED server-side — explicitly
+            # not a failure. The job keeps running; fetch it later with
+            # exec-result. It must not stop the run pipeline.
+            print(f"=== [{i + 1}/{len(vectors)}] DETACHED (rc=75) — job "
+                  f"continues server-side; fetch with exec-result ===",
+                  file=sys.stderr)
+        elif rc != 0:
             print(f"=== [{i + 1}/{len(vectors)}] FAILED rc={rc} ===",
                   file=sys.stderr)
             if first_fail is None:
@@ -1532,12 +1654,12 @@ def cmd_deploy(args) -> int:
             remote[r] = s["sha256"]
     else:
         # Old server (<2.4.1, stat without hash) or an oversize file:
-        # one exec verifies everything (literal paths, no metachars).
+        # one exec verifies everything (L3: shlex-quoted — spaces are safe).
         exec_fallback = True
         c.retry_seconds = 0.0
         resp, status = c.post("/exec",
                               {"command": "sha256sum " + " ".join(
-                                  r for r, _, _ in hashes),
+                                  shlex.quote(r) for r, _, _ in hashes),
                                "cwd": "", "timeout": max(30,
                                                          len(hashes) * 5)},
                               timeout=300.0)
@@ -1592,7 +1714,7 @@ def cmd_verify(args) -> int:
         # Old server (<2.4.1) or oversize file: exec sha256sum fallback.
         c.retry_seconds = 0.0
         r2, st2 = c.post("/exec",
-                         {"command": f"sha256sum {args.remote}",
+                         {"command": f"sha256sum {shlex.quote(args.remote)}",
                           "cwd": "", "timeout": 120}, timeout=150.0)
         if st2 == 0 or r2.get("rejected") or "error" in r2:
             return _err("cannot verify: server predates stat --hash and "
@@ -2329,6 +2451,16 @@ def cmd_screen(args) -> int:
         payload["format"] = fmt
         if mw is not None:
             payload["max_width"] = mw
+        if getattr(args, "inline", False):
+            payload["inline"] = True
+            imw = getattr(args, "inline_max_width", None)
+            if imw is not None:
+                try:
+                    imw = int(imw)
+                except (TypeError, ValueError):
+                    return _err("inline_max_width_invalid: "
+                                "--inline-max-width must be an integer", 2)
+                payload["inline_max_width"] = imw
         c = _client_from_args(args)
         # approvals can block; outlive them
         resp, status = c.post("/screen/shot", payload, timeout=180)
@@ -2342,6 +2474,26 @@ def cmd_screen(args) -> int:
             print(f"[{f.get('screen')}] {f.get('path')}  "
                   f"{f.get('width')}x{f.get('height')} {f.get('format')}  "
                   f"{f.get('bytes')} B  sha256 {f.get('sha256')}")
+        if resp.get("image_b64"):
+            data = base64.b64decode(resp["image_b64"])
+            to = getattr(args, "to", None)
+            if to and to != "-":
+                os.makedirs(os.path.dirname(os.path.abspath(to)),
+                            exist_ok=True)
+                with open(to, "wb") as fh:
+                    fh.write(data)
+                print(f"--- inline image {resp.get('image_width')}"
+                      f"x{resp.get('image_height')} ({len(data)} B) "
+                      f"written to {to}")
+            elif to == "-":
+                try:
+                    sys.stdout.buffer.write(data)
+                except BrokenPipeError:
+                    pass
+            else:
+                print(f"--- inline image {resp.get('image_width')}"
+                      f"x{resp.get('image_height')} ({len(data)} B) "
+                      f"base64 in response (use --to FILE to save it)")
         return 0
 
     if args.screen_cmd == "observe":
@@ -2352,6 +2504,17 @@ def cmd_screen(args) -> int:
         if args.max_width is not None:
             return _err("observe_max_width_unsupported: observe refuses "
                         "max_width — OCR truth needs full resolution", 2)
+        if args.format is not None:
+            return _err("observe_format_unsupported: observe returns OCR "
+                        "text, not an image — --format belongs to 'screen "
+                        "shot'", 2)
+        if getattr(args, "max_words", None) is not None and args.max_words < 1:
+            return _err("observe_max_words_invalid: --max-words must be >= 1",
+                        2)
+        if getattr(args, "min_conf", None) is not None and not (
+                0.0 <= args.min_conf <= 100.0):
+            return _err("observe_min_conf_invalid: --min-conf must be 0-100",
+                        2)
         payload = _screen_target_payload(args)
         c = _client_from_args(args)
         resp, status = c.post("/screen/observe", payload, timeout=300)
@@ -2362,12 +2525,26 @@ def cmd_screen(args) -> int:
         for f in resp.get("files", []):
             print(f"--- shot: {f.get('path')} ({f.get('width')}"
                   f"x{f.get('height')}, sha256 {f.get('sha256')})")
+        if getattr(args, "json", False):
+            print(json.dumps(resp, indent=2))
+            return 0
+        max_words = getattr(args, "max_words", None)
+        min_conf = getattr(args, "min_conf", 0.0) or 0.0
         for o in resp.get("observe", []):
-            words = o.get("words", [])
+            words = [w for w in o.get("words", [])
+                     if float(w.get("conf", 0)) >= min_conf]
             print(f"--- screen [{o.get('screen')}] text: "
                   f"{o.get('text', '')[:400]}")
-            print(f"--- screen [{o.get('screen')}] {len(words)} word(s) "
-                  f"with global-coord boxes")
+            print(f"--- screen [{o.get('screen')}] {len(words)} word(s), "
+                  f"global-coord boxes (x y w h conf) — feed straight "
+                  f"into 'input mouse --x --y':")
+            shown = words if max_words is None else words[:max_words]
+            for w in shown:
+                print(f"    {w.get('text')!r}  {w.get('x')} {w.get('y')} "
+                      f"{w.get('w')} {w.get('h')}  conf {w.get('conf')}")
+            if max_words is not None and len(words) > max_words:
+                print(f"    ... {len(words) - max_words} more "
+                      f"(raise --max-words or --min-conf)")
         windows = resp.get("windows", [])
         if resp.get("windows_error"):
             print(f"--- windows unavailable: {resp['windows_error']}")
@@ -2408,6 +2585,10 @@ def cmd_input(args) -> int:
         if args.action == "drag":
             payload.update(from_x=args.from_x, from_y=args.from_y,
                            to_x=args.to_x, to_y=args.to_y)
+            if getattr(args, "steps", None) is not None:
+                payload["steps"] = args.steps
+            if getattr(args, "duration_ms", None) is not None:
+                payload["duration_ms"] = args.duration_ms
         elif args.action == "scroll":
             payload.update(x=args.x, y=args.y, dx=args.dx, dy=args.dy)
         else:
@@ -2429,7 +2610,7 @@ def cmd_input(args) -> int:
                 return _err(f"input_modifier_invalid: unknown modifier "
                             f"{bad!r} — use ctrl|shift|alt|meta", 2)
             payload["modifiers"] = mods
-    else:    # text
+    elif verb == "text":
         if not args.text:
             return _err("input_text_required: --text is mandatory "
                         "(printable ASCII only; special keys go through "
@@ -2437,18 +2618,113 @@ def cmd_input(args) -> int:
         if args.action:
             return _err("action_needs_mouse: --action belongs to "
                         "'input mouse'", 2)
+        if args.modifiers:
+            return _err("modifiers_need_key: --modifiers belongs to 'input "
+                        "key' (text is typed literally; use 'input key "
+                        "--keysym ... --modifiers ...' for chords)", 2)
+        if args.keysym:
+            return _err("keysym_needs_key: --keysym belongs to 'input key'",
+                        2)
         payload = {"text": args.text}
+        if getattr(args, "delay_ms", None) is not None:
+            payload["delay_ms"] = args.delay_ms
+    elif verb == "clipboard":
+        action = args.action or "get"
+        if action not in ("get", "set", "paste"):
+            return _err(f"clipboard_action_invalid: unknown action "
+                        f"{action!r} - use get|set|paste", 2)
+        if action == "set" and not args.text:
+            return _err("clipboard_text_required: --text is mandatory "
+                        "for 'input clipboard --action set'", 2)
+        payload = {"action": action}
+        if args.text is not None:
+            payload["text"] = args.text
+    elif verb == "window":
+        if args.id is None:
+            return _err("window_id_required: --id is mandatory (an "
+                        "integer window id from 'screen observe')", 2)
+        payload = {"id": args.id}
+    else:
+        return _err(f"unknown input verb: {verb}", 2)
+    # v2.9.3 (8.2): act-with-next-frame flags — loud contracts first.
+    if verb in ("mouse", "key", "text"):
+        if getattr(args, "frame_to", None) and not getattr(args, "then", None):
+            return _err("frame_to_needs_then: --frame-to saves the frame "
+                        "image returned by --then shot", 2)
+        if getattr(args, "frame", None) and verb != "mouse":
+            return _err("frame_needs_mouse: --frame maps MOUSE coordinates "
+                        "from frame pixels; 'input key/text' take no "
+                        "coordinates", 2)
+        if getattr(args, "then", None):
+            payload["then"] = args.then
+        if getattr(args, "frame", None):
+            payload["frame"] = args.frame
+        if getattr(args, "expected_frame", None):
+            payload["expected_frame"] = args.expected_frame
+    elif (getattr(args, "then", None) or getattr(args, "frame", None)
+          or getattr(args, "expected_frame", None)
+          or getattr(args, "frame_to", None)):
+        return _err("frame_flags_need_input: --then/--frame/--expect-frame/"
+                    "--frame-to belong to 'input mouse|key|text'", 2)
     c = _client_from_args(args)
     # the approval (first op) can block; outlive it
-    resp, status = c.post(f"/input/{verb}", payload, timeout=180)
+    endpoint = {"clipboard": "/clipboard",
+                "window": "/window/activate"}.get(verb, f"/input/{verb}")
+    resp, status = c.post(endpoint, payload, timeout=180)
     if status == 0:
         return _err(resp.get("message", "connection failed"), 3)
     if "error" in resp:
         return _err_from_resp(resp)
+    if verb == "clipboard" and (args.action or "get") == "get":
+        print(resp.get("text", ""))
+        if resp.get("truncated"):
+            print("[clipboard output truncated at 1 MB]", file=sys.stderr)
     d = resp.get("drive", {})
-    print(f"--- injected; drive session: {d.get('events_used')}"
+    word = "done" if verb in ("clipboard", "window") else "injected"
+    print(f"--- {word}; drive session: {d.get('events_used')}"
           f"/{d.get('events_cap')} events, expires in "
           f"{d.get('expires_in_s')}s (click the banner to disarm)")
+    fr = resp.get("frame")
+    if fr:
+        g = fr.get("geometry") or [0, 0, 0, 0]
+        print(f"--- frame {fr.get('id')}: screen [{fr.get('screen')}] "
+              f"{fr.get('width')}x{fr.get('height')} frame-pixels "
+              f"(k={fr.get('k')}) at ({g[0]},{g[1]}) — next: 'input mouse "
+              f"--frame {fr.get('id')} --expect-frame {fr.get('id')} "
+              f"--then shot'")
+        if fr.get("image_b64"):
+            data = base64.b64decode(fr["image_b64"])
+            to = getattr(args, "frame_to", None)
+            if to and to != "-":
+                os.makedirs(os.path.dirname(os.path.abspath(to)),
+                            exist_ok=True)
+                with open(to, "wb") as fh:
+                    fh.write(data)
+                print(f"--- frame image {fr.get('image_width')}"
+                      f"x{fr.get('image_height')} ({len(data)} B) "
+                      f"written to {to}")
+            elif to == "-":
+                try:
+                    sys.stdout.buffer.write(data)
+                except BrokenPipeError:
+                    pass
+            else:
+                print(f"--- frame image {fr.get('image_width')}"
+                      f"x{fr.get('image_height')} ({len(data)} B) base64 "
+                      f"in response (use --frame-to FILE to save it)")
+        else:
+            if getattr(args, "frame_to", None):
+                print("--- frame-to ignored: then observe returns words, "
+                      "not an image", file=sys.stderr)
+            print(f"--- frame text: {fr.get('text', '')[:400]}")
+            words = fr.get("words", [])
+            print(f"--- frame {len(words)} word(s), FRAME-PIXEL boxes "
+                  f"(x y w h conf) — map with --frame {fr.get('id')}:")
+            for w in words[:30]:
+                print(f"    {w.get('text')!r}  {w.get('x')} {w.get('y')} "
+                      f"{w.get('w')} {w.get('h')}  conf {w.get('conf')}")
+            if len(words) > 30:
+                print(f"    ... {len(words) - 30} more")
     return 0
 
 
@@ -2600,8 +2876,8 @@ def cmd_approvals(args) -> int:
     c = _client_from_args(args)
     if args.approvals_cmd == "list":
         resp, status = c.post("/approvals/list", {})
-        if status == 0:
-            return _err(resp.get("message", "connection failed"), 3)
+        if status != 200:
+            return _err(resp.get("message", f"approvals list failed (HTTP {status})"), 3)
         pend = resp.get("pending", [])
         if not pend:
             print("(no pending approvals)")
@@ -2614,15 +2890,17 @@ def cmd_approvals(args) -> int:
             return _err("approvals wait requires --id", 2)
         resp, status = c.post("/approvals/wait", {
             "id": args.id, "timeout": args.timeout}, timeout=args.timeout + 30)
-        if status == 0:
-            return _err(resp.get("message", "connection failed"), 3)
+        if status != 200:
+            return _err(resp.get("message", f"approvals wait failed (HTTP {status})"), 3)
         print(f"{resp.get('id')}: {resp.get('status')}")
         a = resp.get("approval") or {}
-        if a.get("status") in ("approved", "denied"):
-            print(f"  {a['op']}: {a['summary']} — {a['status']} by "
-                  f"{a.get('decided_by')}")
-            return 0 if a["status"] == "approved" else 1
-        return 0
+        st = a.get("status")
+        if st in ("approved", "denied"):
+            print(f"  {a['op']}: {a['summary']} — {st} by {a.get('decided_by')}")
+            return 0 if st == "approved" else 1
+        if st == "pending" or resp.get("status") == "pending":
+            return 4
+        return 5
     return _err(f"unknown approvals subcommand: {args.approvals_cmd}", 2)
 
 
@@ -3188,12 +3466,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-width", default=None, dest="max_width",
                     help="Optional downscale width, aspect kept "
                          "(shot only; observe refuses it).")
+    sp.add_argument("--inline", action="store_true",
+                    help="shot: also return a downscaled PNG base64-"
+                         "inlined so a multimodal agent can see it in "
+                         "the same response.")
+    sp.add_argument("--inline-max-width", default=None,
+                    dest="inline_max_width",
+                    help="shot --inline: downscale width (default 1280).")
+    sp.add_argument("--to", default=None,
+                    help="shot --inline: write the decoded image to this "
+                         "local file.")
+    sp.add_argument("--json", action="store_true",
+                    help="observe: dump the full raw JSON response "
+                         "(all word boxes, windows) instead of the "
+                         "compact listing.")
+    sp.add_argument("--max-words", type=int, default=None,
+                    dest="max_words",
+                    help="observe: cap the printed word boxes per screen "
+                         "(default: all).")
+    sp.add_argument("--min-conf", type=float, default=None,
+                    dest="min_conf",
+                    help="observe: drop words below this OCR confidence "
+                         "(0-100).")
     sp.set_defaults(func=cmd_screen)
 
     sp = sub.add_parser("input",
                         help="Input injection (v2.7.0) — bounded drive "
                              "mode; off until the host enables it.")
-    sp.add_argument("input_cmd", choices=["mouse", "key", "text"])
+    sp.add_argument("input_cmd", choices=["mouse", "key", "text", "clipboard",
+                                          "window"])
     sp.add_argument("--action", default=None,
                     help="mouse: move|click|doubleclick|drag|scroll")
     sp.add_argument("--button", default=None,
@@ -3204,14 +3505,45 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--from-y", type=float, default=None, dest="from_y")
     sp.add_argument("--to-x", type=float, default=None, dest="to_x")
     sp.add_argument("--to-y", type=float, default=None, dest="to_y")
-    sp.add_argument("--dx", type=float, default=None)
-    sp.add_argument("--dy", type=float, default=None)
+    sp.add_argument("--dx", type=float, default=None,
+                    help="scroll: horizontal units (>0 = right, "
+                         "<0 = left)")
+    sp.add_argument("--dy", type=float, default=None,
+                    help="scroll: vertical units (>0 = UP, <0 = DOWN)")
     sp.add_argument("--keysym", default=None,
                     help="key: X11 keysym name (Return, F5, a, ...)")
     sp.add_argument("--modifiers", default=None,
                     help="key: comma list ctrl,shift,alt,meta")
     sp.add_argument("--text", default=None,
                     help="text: printable ASCII string to type")
+    sp.add_argument("--id", type=int, default=None,
+                    help="window: integer window id to activate (from "
+                         "'screen observe' windows)")
+    sp.add_argument("--steps", type=int, default=None,
+                    help="drag: interpolated motion steps (default 1; "
+                         "raise for apps/games that need a real drag)")
+    sp.add_argument("--duration-ms", type=int, default=None,
+                    dest="duration_ms",
+                    help="drag: spread the motion over this many ms")
+    sp.add_argument("--delay-ms", type=int, default=None,
+                    dest="delay_ms",
+                    help="text: pause between characters (games/UIs that "
+                         "drop same-tick keystrokes)")
+    sp.add_argument("--then", default=None, choices=["shot", "observe"],
+                    help="mouse/key/text: capture the NEXT frame in the "
+                         "same response (shot: inline PNG; observe: OCR "
+                         "words) — needs the capture class pre-approved "
+                         "(the Full auto preset).")
+    sp.add_argument("--frame", default=None,
+                    help="mouse: coordinates are FRAME PIXELS of this "
+                         "frame id (from a previous 'then' response).")
+    sp.add_argument("--expect-frame", default=None, dest="expected_frame",
+                    help="refuse (409 frame_stale) unless this frame id "
+                         "is still the latest — the expected_version "
+                         "guard for the screen.")
+    sp.add_argument("--frame-to", default=None, dest="frame_to",
+                    help="then shot: write the decoded frame PNG to this "
+                         "local file ('-' = stdout).")
     sp.set_defaults(func=cmd_input)
 
     sp = sub.add_parser("ledger",

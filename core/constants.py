@@ -7,7 +7,7 @@ import os
 # Identity / protocol
 # ---------------------------------------------------------------------------
 
-LLMAC_VERSION = "2.8.4"
+LLMAC_VERSION = "2.9.3"
 KEY_PREFIX = "llmac_"
 STATE_SCHEMA_VERSION = 2
 EXPORT_FORMAT = "llmac-session-export"
@@ -50,6 +50,8 @@ READ_DEFAULT_BYTES = 64 * 1024
 READ_LINE_COUNT_MAX_BYTES = 64 * 1024 * 1024
 MAX_SEARCH_RESULTS = 200                   # grep/glob hits per call
 MAX_SEARCH_FILES = 3000                   # files walked per search
+# M7: wall-clock budget for a regex content scan (killable child interpreter).
+SEARCH_TIME_BUDGET_S = 10.0
 MAX_TREE_ENTRIES = 500
 MAX_BATCH_OPS = 64                         # ops accepted per POST /batch
 MAX_BATCH_RESPONSE_BYTES = 8 * 1024 * 1024  # aggregate /batch response cap
@@ -115,7 +117,8 @@ HISTORY_ROTATE_BYTES = 10 * 1024 * 1024    # rotate history.jsonl at 10 MB
 # ---------------------------------------------------------------------------
 # The screen channel (v2.7.0 — ASK-016/017)
 # ---------------------------------------------------------------------------
-DEFAULT_SHOT_DIR = "/mnt/Tera/Process/llmac-work/shots"  # evidence dir (setting screen_shot_dir)
+DEFAULT_SHOT_DIR = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "bridge_data", "shots")  # evidence dir (setting screen_shot_dir)
 MAX_SHOT_WIDTH = 20000                  # screen.shot max-width clamp
 SHOT_JPG_QUALITY = 85                   # jpg encode quality
 SCREEN_INPUT_MAX_EVENTS_DEFAULT = 500   # drive-mode event cap (setting screen_input_max_events)

@@ -1,5 +1,226 @@
 # CHANGES — v2 ("LLM Directory Bridge" → "LLMAC")
 
+## 2.9.3 — act-with-next-frame (8.2) + Spectacle off the GUI thread (H5)
+
+Builds on 2.9.2. Client SHA-256 CHANGES (llmac.py) — republish / re-pin.
+Tests: `tests/test_v293_frame_loop.py` (22 pins) + `tests/test_v294_evidence_dir.py` (7 pins, 8.6). Full suite green: 838 tests.
+
+**8.2 — act-with-next-frame**
+* New `core/frames.py`: per-agent FrameRegistry (last 8, memory-only),
+  `check_expected_frame` (409 frame_stale vs the agent's LATEST frame —
+  the expected_version pattern for the screen), `map_frame_coords`
+  (frame pixels → global logical: k = phys_w/image_w,
+  g = origin + px*k/scale), `then_frame` (capture + register + return
+  {id, screen, geometry, width, height, coord_space, k, image_b64 |
+  words+text}).
+* `/input/mouse|key|text` accept `frame`, `expected_frame`, `then`
+  (shot|observe). The guard runs BEFORE injection (a stale frame never
+  injects); `then` runs after and is FAIL-CLOSED on consent: the capture
+  class must be enabled AND pre-approved ('always' or a live session
+  grant), else 403 then_requires_auto_approval pointing at the Full auto
+  (drive) preset — the refusal states plainly that the input itself ran.
+  observe word boxes are converted into the same frame-pixel space.
+* Client: `input … --then shot|observe --frame ID --expect-frame ID
+  --frame-to FILE` (loud rc-2 contracts: --frame is mouse-only,
+  --frame-to needs --then, none of them apply to clipboard/window).
+
+**H5 — Spectacle off the GUI thread (the GUI path, not just --headless)**
+* `core.screen.spectacle_png()` (Qt-free, unit-tested): the merged
+  full-desktop subprocess with named refusals — rc/empty →
+  screen_capture_unsupported (403), timeout → shot_timeout (504; was a
+  raw TimeoutExpired on the headless path).
+* `QtScreenService.capture`: on KDE Wayland the subprocess runs on the
+  CALLING (server) thread; only the fast crop/scale/encode hops to the
+  GUI main thread (`_crop_spectacle` → shared `_finish_pairs`). A 60 s
+  Spectacle can no longer starve the banner/approval ring or outlive the
+  bridge timeout. Native X11/Windows grab is unchanged (fast, on-thread).
+* Headless `_full_image` shares `spectacle_png` (one invocation, one set
+  of refusal codes).
+
+**8.6 — evidence-dir hardening**
+* `_shot_dir` now refuses a symlinked `screen_shot_dir` leaf (403
+  `shot_dir_symlink`; the base resolver silently realpath-resolved it
+  before), re-checks the sandbox roots AFTER `makedirs` (403
+  `shot_dir_outside_roots`, closing the check->mkdir symlink-swap race),
+  and asserts the result is a real directory. The base resolver is kept
+  intact as `_shot_dir_base`; the return value is unchanged (it already
+  returned the realpath). Server-only (`core/api.py`); `llmac.py` is
+  untouched by 8.6.
+* Residual TOCTOU (documented, not fixed): a rename/symlink swap of the
+  CANONICAL path after the final check can still redirect the write;
+  full closure needs dirfd/openat pinning — out of scope here.
+* Tests: `tests/test_v294_evidence_dir.py` (7 pins). The 8.6 full sweep
+  also caught 2 stale era-pin literals in `test_v240_tier_a.TestVersion`
+  (still at "2.8.4"); flipped to 2.9.3 per the "era pins flip as always"
+  convention. Full suite green: 838 tests on Python 3.14.
+
+**Test hygiene (found by the full sweep)**
+* 23 era-pin literals in 8 test modules were stale at "2.9.0" (missed by
+  the 2.9.1/2.9.2 bumps — they fail identically on the 2.9.2 baseline).
+  Flipped to 2.9.3 per the "era pins flip as always" convention; all 8
+  version-truth classes green.
+
+Still deferred: 8.5 libei/portal + SendInput (needs real Wayland/Windows
+hardware), M11 key-level lock-state (clipboard covers the real-workload
+case).
+
+## 2.9.2 — UI de-boxing, the rest of the review queue, and the autonomy core
+
+Builds on 2.9.1. Client SHA-256 CHANGES (llmac.py) — republish / re-pin.
+Tests: `tests/test_v292_review_fixes.py` (12 pins). Headless regression green:
+v292 (12), v291 fast (8), v285, v270 input/drive/renew/cap subset, state/edits/search.
+
+**GUI — the “cut-off boxes” fix**
+* The dark QSS painted `QMainWindow, QDialog, QWidget` with the canvas color,
+  so EVERY QLabel and layout container drew its own darker rectangle on the
+  cards. Canvas now belongs to top-level windows only; containers/labels are
+  transparent (the surface beneath shows through), scroll viewports are
+  transparent, and the inset wells (lists/tables/text) get rounded corners +
+  a hairline so they read as deliberate controls. Cards keep their elevation;
+  pills/inputs/banner keep their own fills.
+
+**Remaining review defects**
+* L2 — a detached exec (rc 75) no longer stops a `run` pipeline; it is reported
+  as DETACHED and the run continues (fetch later with exec-result).
+* L3 — deploy/verify exec fallbacks shlex-quote remote paths (spaces no longer
+  false-report a mismatch).
+* L5 — non-numeric LLMAC_PORT/LDB_PORT yields the structured ERROR line (rc 2),
+  not a traceback.
+* L6 — corrupt gzip obeys the connection_failed contract; Accept-Encoding is
+  no longer sent on raw paths.
+* L7 — public-IP fetch uses a generation token + signal detach (quit() was a
+  no-op); stale fetches can no longer regress the card to (unknown).
+* L8 — native capture resolves the screen by stable NAME first (hot-plug
+  reorder no longer grabs the wrong monitor).
+* L9 — a missing --dir warns per path; headless refuses to start sharing
+  nothing when every given --dir is invalid (fail closed).
+* L10 — drive authorize-and-reserve is ONE lock section (concurrent input ops
+  can no longer exceed the event cap by one).
+* M15 — the --tap monitor peeks the kernel buffer via a duplicated fd, so it
+  works on TLS (SSLSocket.recv refused MSG_PEEK) and never consumes the stream.
+
+**Autonomy redesign (the genuinely-improving core of §8)**
+* §8.3 — one “⚡ Full auto (drive)” preset in Security → Screen access: enables
+  shots+observe+input, sets all three approval modes to 'always', arms
+  auto-renew — one click instead of six switches, applied atomically. The
+  disarm banner, forced [INPUT CONTROL] inbox notices, WARN op-log and drive
+  caps all stay in force. (`core.screen.full_auto_settings()` is the pure,
+  testable bundle.)
+* §8.4 — clipboard + window ops as first-class drive actions: POST /clipboard
+  (get|set|paste) and POST /window/activate, plus `llmac input clipboard
+  --action get|set|paste [--text …]` and `llmac input window --id N`. Clipboard
+  is layout-proof (neutralizes most of M11); window-activate focuses by id so
+  the agent stops clicking merely to focus. Both ride the input channel
+  (off-by-default, drive-gated, WARN-logged, own-window refusal).
+
+Deferred (larger / platform-bound, separate phase): §8.1 normalized coordinate
+space, §8.2 act-with-next-frame loop, §8.5 libei/portal + SendInput backends.
+
+## 2.9.1 — review-queue fixes (the remaining bug queue from the v2.9.0 audit)
+
+Correctness/safety fixes only; no protocol break. Client SHA-256 CHANGES
+(llmac.py) — republish the release. Tests: `tests/test_v291_review_queue.py`.
+Reproducible patch script: `tools/apply_review_fixes.py`.
+
+**Host**
+* **M1 — per-agent event filtering.** `/events` no longer leaks another
+  agent's approvals, writes, deletes, notes or inbox messages. `EventBus.wait`
+  takes a `viewer`; events tagged `data.agent` are visible only to that agent,
+  untagged host events (proc_exit/proc_log/agents_changed) stay global. The
+  follow watermark (`last_seq`) advances only over delivered events, so a
+  poller never skips its own events that landed after the snapshot.
+* **M2 — edit/write stale-snapshot re-read after approval.** `/edit` re-reads
+  the file AFTER the approval wait and refuses `409 edit_stale_snapshot` if it
+  changed (or vanished) meanwhile, instead of applying ops to a stale snapshot
+  and clobbering concurrent changes. `/write` re-checks `expected_version`
+  after the wait too.
+* **M5 — share-rebuild race.** `auto_all` share grants rebuild `ctx.sandbox`
+  under a new `ctx.roots_lock` (read-copy-update was losing concurrent grants).
+* **M6 — session locking.** Every `AgentSession` mutation/read is guarded by a
+  per-session `RLock` (the registry lock only guarded the map); the GUI
+  transcript render takes it too. No more dict-changed-size / lost-update races
+  between request threads and the GUI thread.
+* **M7 — regex time budget.** Regex content scans run under a hard, KILLABLE
+  wall-clock budget (`SEARCH_TIME_BUDGET_S`, default 10s) in a short-lived child
+  interpreter; a catastrophic pattern can no longer hang a request thread
+  forever. Literal scans check the budget cooperatively per file/line and
+  return partial hits with `time_budget_exceeded`. Timeout maps to HTTP 408.
+* **L13 — auth-failure map.** Each auth failure prunes expired entries for ALL
+  IPs, not just the requester, so the per-IP failure map cannot grow unbounded
+  from rotating/spoofed sources.
+* **L11 — state backup.** `state.json.bak` is only overwritten when the current
+  `state.json` parses; corrupt bytes are quarantined as `state.json.corrupt-<ts>`
+  instead of clobbering the last good backup.
+
+**GUI**
+* **L12 — banner off the GUI thread.** `_disarm_drive` marshals the whole
+  banner update (including the `isVisible()` read) to the main thread via
+  `MainThreadCaller`; the XI2 listener thread never touches widget state.
+* **M13 — drive state dies with the server/toggle.** Stopping the server and
+  turning Screen-input OFF both close every drive session, revoke the
+  until-restart input grant and hide the banner (the ctx is reused across
+  stop/start, so control could otherwise auto-resume).
+
+**Client (`llmac.py`)**
+* **M14 — download truncation / `-`.** `download` pages past the host's per-call
+  cap until the WHOLE file lands (it used to save a silently truncated head),
+  detects mid-transfer file changes, and streams raw bytes to stdout for `-`
+  instead of creating a file named `-`. `read --to -` on binary files likewise
+  streams to stdout. `--offset/--limit` still request a partial slice.
+* **M16 — hex-find continuation.** The hit-cap continuation hint now says
+  `--find-hex <same bytes>` (never `--find-text` on the hex pattern, which
+  text-encodes the bytes and searches for a different string).
+* **L4 — loud contracts.** `screen observe --format` and `input text
+  --modifiers` (and `--keysym`) refuse with rc 2 instead of silently dropping
+  the flag. `observe --max-words/--min-conf` are validated.
+* Low-severity sweep: `screen shot --inline --to` creates parent dirs and
+  honors `-` (stdout).
+
+Deferred (design sign-off needed, not bugs): the §8.2–8.4 redesign items
+(full-auto preset, act-with-next-frame, clipboard/window ops). The original
+L2/L3/L7/L8 review text was not recoverable in the finisher session; the
+low-severity sweep above covers the concrete small bugs re-found in the touched
+modules — paste the original review to map them exactly.
+
+## 2.9.0 — the screen channel, made trustworthy + fully auto-approvable
+
+Fixes the correctness bugs that made vision/input unreliable, closes the
+safety holes, and lets a headless host see and drive the screen on its own.
+
+**Correctness**
+* Input: Shift is no longer held for every key (`_keycode_for` read a
+  list-of-tuples wrong, so `input text "hello"` typed `HELLO`). Keycode
+  resolution is cached (no per-character X round-trip).
+* `screen shot/observe --target all` no longer 500s (`shot_filename("all")`
+  did `int("all")`). Same-second shots no longer overwrite (`unique_path`).
+* Multi-monitor crops subtract the union origin (negative-coordinate
+  monitors grabbed the wrong pixels). Observe no longer re-OCRs the merged
+  file with screen-0 geometry. Missing tesseract binary is a clean refusal.
+
+**Full-auto vision + input**
+* `screen observe` joined the per-class approval modes
+  (`screen_observe_approval`: per_shot/session/always) — before, the first
+  OCR read after every restart forced a human click even on full auto.
+* Headless vision + input: Qt-free `HeadlessScreenService` (X11 GetImage /
+  KDE spectacle) + XTest backend installed in `--headless` when reachable.
+* The client now PRINTS the OCR word boxes (`--json`, `--max-words`,
+  `--min-conf`) instead of discarding them; `screen shot --inline` returns
+  a downscaled PNG (`--to FILE`) for multimodal agents.
+
+**Safety**
+* A human disarm STAYS disarmed even under "Always approve" until re-armed
+  (new GUI button / toggle). Before, `always` re-opened control instantly.
+* Own-window guard is PID-aware (`is_own_window`/`_NET_WM_PID`): dialogs +
+  banner covered, self-approval loop dead by construction on X11 too.
+* XI2 physical-input disarm listener is persistent (loops + reconnects).
+
+**Input ergonomics**: drag `--steps`/`--duration-ms`, text `--delay-ms`,
+modifiers must be a list (loud rejection), scroll sign documented.
+
+**Portability**: default shot dir is `<project>/bridge_data/shots`; version
+truth 2.9.0 in both copies. Tests: `tests/test_v290_screen_fixes.py`.
+
+
 ## Unreleased (proposed 2.8.6) — auto-approve that stays approved, Inbox scroll, safer reads
 
 * **Input injection: a capped drive session renews itself instead of
@@ -884,7 +1105,7 @@ of exec --save, a tail window in the GUI, and the bench-harness fix
 lesson #8 demanded. DXHR-RE ergonomics stays the top rank driver; the
 primitives are tool-side only.
 
-**`read --hex --find-hex P` / `--find-text T` (scan a binary, land on
+**`read --find-hex P` / `--find-text T` (scan a binary, land on
 its bytes)**
 * The GOTO/search primitive for binary blobs: scan a file for a hex
   byte pattern (`--find-hex "4d 5a"`) or a literal string
