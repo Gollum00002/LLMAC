@@ -38,6 +38,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 from .constants import (
+    ACK_GATE_DEFAULT_OPS,
     APPROVAL_WAIT_MAX, CLIENT_DOWNLOAD_URL, CLIENT_REPO_URL,
     DEFAULT_IGNORES, DELETE_CONFIRM_THRESHOLD,
     EXEC_OUTPUT_CAP, EXEC_HEAD_KEEP, EXEC_TAIL_KEEP, EXEC_TIMEOUT_DEFAULT,
@@ -794,6 +795,82 @@ class RawResponse:
         self.meta = meta or {}
 
 
+# v2.9.5: paths that stay open while the agent owes a reply / an ack —
+# everything it needs to DISCHARGE the obligation, plus read-only identity.
+# (`/session/reset` is deliberately NOT here: it would wipe the obligation.)
+GATE_EXEMPT = frozenset({
+    "/health", "/info", "/events", "/approvals/wait",
+    "/session/inbox", "/session/note", "/session/ack",
+    "/session/status", "/session/log",
+})
+
+
+def _gate_limit(ctx) -> int:
+    try:
+        return max(0, int(ctx.settings.get("ack_gate_ops",
+                                           ACK_GATE_DEFAULT_OPS)))
+    except (TypeError, ValueError):
+        return ACK_GATE_DEFAULT_OPS
+
+
+def _gate_ops_left(ctx, sess):
+    """Gated ops still allowed before refusal, or None when the gate is
+    off."""
+    limit = _gate_limit(ctx)
+    if limit <= 0:
+        return None
+    return max(0, limit - sess.owed_ops)
+
+
+def _gate_howto(owed: int, pend: int) -> str:
+    bits = []
+    if owed:
+        bits.append("read the operator's message(s) with `python3 llmac.py "
+                    "session inbox`, then answer with `python3 llmac.py "
+                    "session note --text \"...\"`")
+    if pend:
+        bits.append("acknowledge the reminder(s) with `python3 llmac.py "
+                    "session ack` (or `session ack --no --note \"why\"`)")
+    return "; ".join(bits)
+
+
+def _reply_gate(h, path: str, agent: dict) -> None:
+    """v2.9.5: the ENFORCED part. After ack_gate_ops operations made with
+    an unanswered operator message or an unacknowledged reminder, every
+    non-exempt op is refused (428 reply_required) until the agent
+    discharges the obligation. Raises OpBlocked; a no-op otherwise."""
+    if path in GATE_EXEMPT:
+        return
+    ctx = h.ctx
+    try:
+        ctx.reminders.tick(ctx.sessions, ctx.events)
+    except Exception:
+        pass
+    sess = ctx.sessions.get(agent["name"])
+    owed = sess.awaiting_reply()
+    pend = len(sess.pending_reminders())
+    if not owed and not pend:
+        sess.clear_owed_ops()
+        return
+    n = sess.bump_owed_ops()
+    limit = _gate_limit(ctx)
+    if limit <= 0 or n <= limit:
+        return
+    if n == limit + 1:
+        ctx.op_log("WARN", f"REPLY GATE: {agent['name']} is refused — "
+                           f"{owed} unanswered message(s), {pend} "
+                           f"unacknowledged reminder(s) after {limit} ops",
+                   agent=agent)
+    raise OpBlocked(428, {
+        "error": "reply_required",
+        "owed_replies": owed,
+        "reminders_pending": pend,
+        "message": ("Operations are refused until you discharge what the "
+                    "operator is waiting on: " + _gate_howto(owed, pend)
+                    + ". Then retry this operation."),
+    })
+
+
 def _stamp_unread(h, headers: dict) -> None:
     """v2.5.1 (ASK-005): the ENFORCED notice — every authenticated
     response carries the acting agent's unread inbox count, so an
@@ -813,9 +890,21 @@ def _stamp_unread(h, headers: dict) -> None:
             pass
         sess = h.ctx.sessions.get(name)
         headers["X-LLMAC-Unread"] = str(sess.unread_count())
-        r = sess.unread_reminders()
-        if r:
-            headers["X-LLMAC-Unread-Reminders"] = str(r)
+        # v2.9.5: two SEPARATE obligations, two separate signatures.
+        owed = sess.awaiting_reply()
+        pend = sess.pending_reminders()
+        headers["X-LLMAC-Owed-Replies"] = str(owed)
+        headers["X-LLMAC-Reminders-Pending"] = str(len(pend))
+        if pend:
+            rules = [(m.get("rule") or m.get("text") or "")[:300]
+                     for m in pend[:6]]
+            headers["X-LLMAC-Reminder-Rules"] = base64.b64encode(
+                json.dumps(rules, ensure_ascii=False).encode("utf-8")
+            ).decode("ascii")
+        if owed or pend:
+            left = _gate_ops_left(h.ctx, sess)
+            if left is not None:
+                headers["X-LLMAC-Gate-Left"] = str(left)
     except Exception:
         pass
 
@@ -942,6 +1031,11 @@ class LLMACRequestHandler(BaseHTTPRequestHandler):
         if agent is None:
             return
         if path in GET_ROUTES:
+            try:
+                _reply_gate(self, path, agent)   # v2.9.5
+            except OpBlocked as e:
+                self._send_json(e.status, e.body)
+                return
             query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             try:
                 resp = GET_ROUTES[path](self, self.ctx, agent, query)
@@ -981,6 +1075,11 @@ class LLMACRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_body()
+        except OpBlocked as e:
+            self._send_json(e.status, e.body)
+            return
+        try:                                     # v2.9.5: body is drained
+            _reply_gate(self, path, agent)
         except OpBlocked as e:
             self._send_json(e.status, e.body)
             return
@@ -2658,9 +2757,46 @@ def h_session_note(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     if not text:
         raise OpBlocked(400, {"error": "missing_field", "field": "text"})
     ctx.sessions.record(agent["name"], "note", text[:150])
-    ctx.sessions.note(agent["name"], text)
+    ctx.sessions.note(agent["name"], text, reply=True)   # v2.9.5: a reply
     ctx.events.emit("note", {"agent": agent["name"]})
     return {"stored": True, "notes": len(ctx.sessions.get(agent["name"]).notes)}
+
+
+@route("POST", "/session/ack")
+def h_session_ack(h, ctx: AppContext, agent: dict, p: dict) -> dict:
+    """v2.9.5: acknowledge operator reminders. verdict 'yes' (I am
+    following it) or 'no' (I am not — a short note is then REQUIRED so the
+    human learns why). Default acknowledges every pending reminder; `seq`
+    names one. Idempotent: nothing pending is a clean no-op."""
+    verdict = p.get("verdict", "yes")
+    if verdict not in ("yes", "no"):
+        raise OpBlocked(400, {"error": "bad_field", "field": "verdict",
+                              "message": "verdict must be 'yes' or 'no'."})
+    note = p.get("note") or ""
+    if not isinstance(note, str):
+        raise OpBlocked(400, {"error": "bad_field", "field": "note"})
+    note = note.strip()
+    if verdict == "no" and not note:
+        raise OpBlocked(400, {"error": "note_required",
+                              "message": "A 'no' needs a brief reason: "
+                                         "session ack --no --note \"...\""})
+    seq = p.get("seq")
+    if seq is not None and (not isinstance(seq, int)
+                            or isinstance(seq, bool)):
+        raise OpBlocked(400, {"error": "bad_field", "field": "seq"})
+    sess = ctx.sessions.get(agent["name"])
+    done = sess.ack(verdict, note, seq)
+    if done is None:
+        raise OpBlocked(404, {"error": "no_such_reminder", "seq": seq,
+                              "message": "That seq is not a pending "
+                                         "reminder."})
+    ctx.sessions.record(agent["name"], "ack",
+                        f"{verdict} x{len(done)}" + (f": {note[:80]}"
+                                                    if note else ""))
+    if done:
+        ctx.events.emit("note", {"agent": agent["name"]})
+    return {"acked": done, "verdict": verdict,
+            "remaining": len(sess.pending_reminders())}
 
 
 @route("POST", "/session/reset")

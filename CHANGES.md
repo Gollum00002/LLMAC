@@ -1,5 +1,47 @@
 # CHANGES — v2 ("LLM Directory Bridge" → "LLMAC")
 
+## 2.9.5 — reminders must be acknowledged; inbox replies are enforced
+
+Builds on 2.9.4. Client SHA-256 CHANGES (llmac.py) — republish / re-pin.
+Tests: `tests/test_v294_reminders.py` (54) + `test_v294_reminders_gui.py` (6).
+
+**Why.** In 2.9.4 reminders were advisory text, repeated verbatim. Agents
+skimmed them, and the same banner fatigue spread to real operator messages.
+
+* **Two signatures.** Operator MESSAGE: `#` bars, "HUMAN MESSAGE — YOU MUST
+  READ AND REPLY"; after reading but before replying it stays as
+  "[REPLY OWED]". REMINDER: `~` bars, "[REMINDER — ACKNOWLEDGE]" with the
+  rule text printed IN the block (no extra call to see it).
+* **Reply = a note posted after reading** (`session note`). Host-generated
+  notes never count. `AgentSession.replied_seq / awaiting_reply()`.
+* **Acknowledge = `session ack`** (new route `/session/ack`, new CLI
+  command): `--yes` (default) / `--no --note "why"` (note required) /
+  `--seq N`. Idempotent. The verdict shows in the GUI thread and md/txt/html
+  exports; an unacknowledged reminder shows "awaiting acknowledgement".
+* **Reminders re-send only after ACK** (2.9.4: after read). Each repeat is
+  numbered ("#3"), so it is never byte-identical. Delivery is keyed by
+  (session uid, seq) so `session reset` cannot alias an old delivery.
+* **The gate (enforced).** After `ack_gate_ops` operations (default 8,
+  GUI spinner, 0 = off) made while a message is unanswered or a reminder
+  unacknowledged, every non-exempt op returns 428 `reply_required` naming
+  the exact commands. Exempt: /health /info /events /approvals/wait and
+  /session/{inbox,note,ack,status,log}. `/session/reset` is NOT exempt
+  (it would wipe the obligation). The counter resets when nothing is owed.
+  Runs after the body is drained (no keep-alive desync) and before the
+  semaphore.
+* Headers: `X-LLMAC-Unread` is now HUMAN messages only; new
+  `X-LLMAC-Owed-Replies`, `-Reminders-Pending`, `-Reminder-Rules` (base64
+  JSON, <= 6 x 300 chars), `-Gate-Left`. The 2.9.4 `-Unread-Reminders`
+  header is gone. An older host (no new headers) still yields the classic
+  notice. JSON `inbox_notice` gains owed_replies / reminders_pending /
+  reminder_rules / gate_ops_left; its `message` has no bars or `[INBOX]`.
+* Reminder text cap 3500 chars (header grew).
+* Era pins flipped to 2.9.5. agent.md rule 16a rewritten; README updated.
+
+Behaviour change to know about: with the gate on, an agent that ignores the
+operator is now stopped, not just nagged. Set the spinner to 0 to go back to
+text-only notices.
+
 ## 2.9.4 — reminders: standing notes re-delivered through the Inbox
 
 Builds on 2.9.3. Client SHA-256 CHANGES (llmac.py) — republish / re-pin.

@@ -82,7 +82,7 @@ try:
     # elsewhere, but guarded here it keeps --version honest forever).
     from core.constants import LLMAC_VERSION as VERSION
 except ImportError:
-    VERSION = "2.9.4"   # standalone release-file fallback — keep in sync
+    VERSION = "2.9.5"   # standalone release-file fallback — keep in sync
 CONNECTIONS_FILE = os.path.join(
     os.path.expanduser("~"), ".llmac", "connections.json")
 # v2.8.3: TCP connect + TLS handshake deadline (seconds), independent of
@@ -352,17 +352,37 @@ class Client:
         except (TypeError, ValueError):
             n = None
         self.last_unread = n
-        # v2.9.4: how many of the unread are operator REMINDERS.
+        # v2.9.5: the two obligations arrive as separate headers. A server
+        # that predates them sends only X-LLMAC-Unread: owed falls back to
+        # it, so an old host still produces the classic notice.
+        def _hint(name, default=0):
+            try:
+                return max(0, int(resp.getheader(name)))
+            except (TypeError, ValueError):
+                return default
+        owed = _hint("X-LLMAC-Owed-Replies", max(0, n or 0))
+        rpend = _hint("X-LLMAC-Reminders-Pending")
+        rules = []
+        raw = resp.getheader("X-LLMAC-Reminder-Rules")
+        if raw:
+            try:
+                import base64 as _b64
+                rules = [str(x) for x in
+                         json.loads(_b64.b64decode(raw).decode("utf-8"))]
+            except (ValueError, TypeError):
+                rules = []
+        left = resp.getheader("X-LLMAC-Gate-Left")
         try:
-            r = int(resp.getheader("X-LLMAC-Unread-Reminders") or 0)
-        except (TypeError, ValueError):
-            r = 0
-        if path.startswith("/session/inbox"):
-            _INBOX["unread"] = 0        # reading it IS the acknowledgement
-            _INBOX["reminders"] = 0
-        elif n is not None:
-            _INBOX["unread"] = max(0, n)
-            _INBOX["reminders"] = max(0, min(r, n))
+            left = int(left) if left is not None else None
+        except ValueError:
+            left = None
+        if n is not None or resp.getheader("X-LLMAC-Owed-Replies") is not None:
+            _INBOX["unread"] = 0 if path.startswith("/session/inbox") \
+                else max(0, n or 0)
+            _INBOX["owed"] = owed
+            _INBOX["rpend"] = rpend
+            _INBOX["rules"] = rules
+            _INBOX["left"] = left
 
     def _attempt(self, method: str, path: str, body, headers: dict,
                  raw: bool = False, timeout: float = 30.0) -> tuple:
@@ -514,7 +534,8 @@ class Client:
 # Either way the text states the count: "N message(s) waiting to be
 # addressed in Inbox". Exempt: the inbox read itself.
 
-_INBOX = {"unread": 0, "injected": False, "reminders": 0}
+_INBOX = {"unread": 0, "injected": False, "owed": 0, "rpend": 0,
+          "rules": [], "left": None}
 
 # v2.8: tap events recorded this process (see --tap). Surfaced after
 # each command by _call_with_inbox_notice and folded into JSON results
@@ -523,42 +544,133 @@ _INBOX = {"unread": 0, "injected": False, "reminders": 0}
 _TAP = {"events": []}
 
 
-def _inbox_text(n: int, r: int = 0) -> str:
+def _inbox_text(n: int) -> str:
     noun = "message" if n == 1 else "messages"
-    base = f"{n} {noun} waiting to be addressed in Inbox"
-    if r:     # v2.9.4: say how many are operator reminders
-        base += f" ({r} REMINDER{'S' if r != 1 else ''} from the operator)"
-    return base
+    return f"{n} {noun} waiting to be addressed in Inbox"
 
 
-def _inbox_howto(r: int = 0) -> str:
-    base = ("Stop the current work unit and run `python3 llmac.py session "
+def _inbox_howto() -> str:
+    return ("Stop the current work unit and run `python3 llmac.py session "
             "inbox` (read + clear; `--peek` looks without clearing), "
             "answer with `session note --text \"...\"`, then continue.")
-    if r:
-        base += (" Reminders are standing rules the operator wants "
-                 "re-applied to your current work: read them, follow them, "
-                 "and continue — they need no reply.")
-    return base
 
 
-def _inbox_field(n: int, r: int = 0) -> dict:
-    out = {"unread": n,
-           "message": f"{_inbox_text(n, r)}. {_inbox_howto(r)}"}
+def _left_text(left) -> str:
+    if left is None:
+        return ""
+    if left <= 0:
+        return ("The host will REFUSE your next operations until you do "
+                "this.")
+    return (f"The host refuses operations after {left} more "
+            f"call{'s' if left != 1 else ''} until you do this.")
+
+
+def _notice_active() -> bool:
+    return bool(_INBOX["unread"] or _INBOX["owed"] or _INBOX["rpend"])
+
+
+def _human_block() -> list:
+    """The operator-MESSAGE signature: '#' bars + HUMAN MESSAGE. A reply is
+    required. Distinct from the reminder block on purpose — one is a
+    person talking to you, the other is a standing rule."""
+    u, o = _INBOX["unread"], _INBOX["owed"]
+    if not (u or o):
+        return []
+    bar = "#" * 62
+    lines = [bar]
+    if u:
+        lines += [f"[INBOX] {_inbox_text(u)}.",
+                  "### HUMAN MESSAGE — YOU MUST READ AND REPLY ###",
+                  _inbox_howto()]
+    else:
+        noun = "message" if o == 1 else "messages"
+        lines += [f"[REPLY OWED] You read {o} operator {noun} but have not "
+                  f"replied.",
+                  "### HUMAN MESSAGE — YOU MUST REPLY ###",
+                  "Reply now: `python3 llmac.py session note --text "
+                  "\"<your answer>\"`, then continue."]
+    t = _left_text(_INBOX["left"])
+    if t:
+        lines.append(t)
+    lines.append(bar)
+    return lines
+
+
+def _reminder_block() -> list:
+    """The REMINDER signature: '~' bars, the rule text itself (no extra
+    call needed to see it), and a one-line acknowledgement."""
+    r = _INBOX["rpend"]
+    if not r:
+        return []
+    bar = "~" * 62
+    noun = "standing rule" if r == 1 else "standing rules"
+    lines = [bar, f"[REMINDER — ACKNOWLEDGE] {r} {noun} from the operator "
+                  f"(not a new task):"]
+    for rule in _INBOX["rules"]:
+        first = " ".join(rule.split())
+        lines.append(f"  * {first[:240]}")
+    if r > len(_INBOX["rules"]):
+        lines.append(f"  * (+{r - len(_INBOX['rules'])} more)")
+    lines += ["Acknowledge: `python3 llmac.py session ack`   "
+              "(yes, I am following it)",
+              "      or:    `python3 llmac.py session ack --no --note "
+              "\"why not\"`"]
+    t = _left_text(_INBOX["left"])
+    if t:
+        lines.append(t)
+    lines.append(bar)
+    return lines
+
+
+def _notice_text() -> str:
+    parts = _human_block() + ([""] if _human_block() and _reminder_block()
+                              else []) + _reminder_block()
+    return "\n".join(parts)
+
+
+def _notice_plain() -> str:
+    """The notice as plain sentences for the JSON field (no bars, no
+    bracket markers: the JSON document itself is the signature)."""
+    u, o, r = _INBOX["unread"], _INBOX["owed"], _INBOX["rpend"]
+    bits = []
+    if u:
+        bits.append(f"HUMAN MESSAGE — YOU MUST READ AND REPLY: "
+                    f"{_inbox_text(u)}. {_inbox_howto()}")
+    elif o:
+        bits.append(f"HUMAN MESSAGE — REPLY OWED: you read {o} operator "
+                    f"message(s) but have not replied; run `python3 "
+                    f"llmac.py session note --text \"...\"`.")
     if r:
-        out["reminders"] = r
+        bits.append(f"REMINDER — ACKNOWLEDGE {r} standing rule(s) "
+                    f"(see reminder_rules): run `python3 llmac.py session "
+                    f"ack` (yes) or `session ack --no --note \"why\"`.")
+    t = _left_text(_INBOX["left"])
+    if t and bits:
+        bits.append(t)
+    return " ".join(bits)
+
+
+def _inbox_field() -> dict:
+    out = {"unread": _INBOX["unread"],
+           "owed_replies": _INBOX["owed"],
+           "reminders_pending": _INBOX["rpend"],
+           "message": _notice_plain()}
+    if _INBOX["rules"]:
+        out["reminder_rules"] = list(_INBOX["rules"])
+    if _INBOX["left"] is not None:
+        out["gate_ops_left"] = _INBOX["left"]
     return out
 
 
 def _with_inbox(obj):
-    """Return obj with the inbox notice folded in when messages are
-    unread and obj is a JSON object (copy — the caller's dict is not
-    mutated). A no-op otherwise."""
-    n = _INBOX["unread"]
-    if n and isinstance(obj, dict) and "inbox_notice" not in obj:
+    """Return obj with the notice folded in when something is owed and obj
+    is a JSON object (copy — the caller's dict is not mutated). A no-op
+    otherwise."""
+    if _notice_active() and isinstance(obj, dict) \
+            and "inbox_notice" not in obj:
         _INBOX["injected"] = True
         out = dict(obj)
-        out["inbox_notice"] = _inbox_field(n, _INBOX.get("reminders", 0))
+        out["inbox_notice"] = _inbox_field()
         return out
     return obj
 
@@ -570,19 +682,14 @@ def _call_with_inbox_notice(func, args) -> int:
     success or failure (the notice describes the inbox, not the op)."""
     if func is cmd_run:        # run calls us per sub-command; no double
         return func(args)
-    _INBOX["unread"] = 0
-    _INBOX["reminders"] = 0
-    _INBOX["injected"] = False
+    _INBOX.update(unread=0, owed=0, rpend=0, rules=[], left=None,
+                  injected=False)
     _TAP["events"] = []
     rc = func(args)
-    n = _INBOX["unread"]
-    if n and not _INBOX["injected"]:
+    if _notice_active() and not _INBOX["injected"]:
         try:
             sys.stdout.flush()
-            bar = "-" * 62
-            r = _INBOX.get("reminders", 0)
-            print(f"\n{bar}\n[INBOX] {_inbox_text(n, r)}.\n"
-                  f"{_inbox_howto(r)}\n{bar}")
+            print("\n" + _notice_text())
             sys.stdout.flush()
         except (BrokenPipeError, ValueError):
             pass
@@ -2363,7 +2470,28 @@ def cmd_session(args) -> int:
             # the text says, so it cannot be mistaken for a new task.
             tag = " [REMINDER]" if m.get("tag") == "reminder" else ""
             print(f"[{m.get('seq')}]{tag} {m.get('ts')}  {m.get('text')}")
+            if m.get("tag") != "reminder":
+                print("      ^ operator MESSAGE: reply with `session note "
+                      "--text \"...\"`")
         print(f"--- unread: {resp.get('unread')} message(s)")
+        return 0
+    elif args.session_cmd == "ack":
+        # v2.9.5: acknowledge operator reminders — one cheap call.
+        if getattr(args, "no", False) and getattr(args, "yes", False):
+            return _err("session ack: --yes and --no are exclusive", 2)
+        verdict = "no" if getattr(args, "no", False) else "yes"
+        if verdict == "no" and not (args.note or "").strip():
+            return _err("session ack --no requires --note \"why\"", 2)
+        body = {"verdict": verdict, "note": args.note or ""}
+        if getattr(args, "seq", None) is not None:
+            body["seq"] = args.seq
+        resp, status = c.post("/session/ack", body)
+        if status == 0:
+            return _err(resp.get("message", "connection failed"), 3)
+        if "error" in resp:
+            return _err_from_resp(resp)
+        print(f"acknowledged {len(resp.get('acked', []))} reminder(s): "
+              f"{resp.get('verdict')}; {resp.get('remaining')} pending")
         return 0
     elif args.session_cmd == "log":
         # v2.5.2 (ASK-010): the agent-scoped op-log view. The server
@@ -3462,9 +3590,20 @@ def build_parser() -> argparse.ArgumentParser:
     # session / approvals / events
     sp = sub.add_parser("session", help="Server-side session memory.")
     sp.add_argument("session_cmd", choices=["status", "note", "reset",
-                                             "export", "inbox", "log"])
+                                             "export", "inbox", "log", "ack"])
     sp.add_argument("--text", default=None,
                     help="Note text (for 'note').")
+    sp.add_argument("--yes", action="store_true",
+                    help="v2.9.5: 'session ack' — I am following the "
+                         "reminder (the default).")
+    sp.add_argument("--no", action="store_true",
+                    help="v2.9.5: 'session ack' — I am NOT following it; "
+                         "requires --note with the reason.")
+    sp.add_argument("--note", default=None,
+                    help="v2.9.5: brief reason / comment for 'session ack'.")
+    sp.add_argument("--seq", type=int, default=None,
+                    help="v2.9.5: acknowledge only this reminder seq "
+                         "(default: all pending).")
     sp.add_argument("--peek", action="store_true",
                     help="v2.5.0: 'session inbox' without consuming "
                          "messages — the unread banner keeps counting.")

@@ -160,8 +160,11 @@ bytes do. That is why the audit step and this source repository exist.
 - Server-side session memory and an event stream
 - A human-to-agent **inbox**: messages you send ride along on every result
 - **Reminders**: standing notes you write once ("use web search when required",
-  "only speak English") are re-sent to the agent through its inbox after a
-  duration you pick, tagged REMINDER; set in the GUI Inbox tab, human-only
+  "only speak English") are re-sent through the inbox after a duration you
+  pick. Operator messages (`####` HUMAN MESSAGE, reply required) and reminders
+  (`~~~~`, one-call yes/no `session ack`) have separate signatures, and the
+  host refuses an agent's operations after N unanswered ones (GUI setting,
+  default 8, 0 = off). Human-only: agents have no route to create reminders
 - Optional raw shell `exec` and background processes, **off by default**
 - Optional **screen channel** (screenshots, OCR, input), see
   [SECURITY.md](SECURITY.md#optional-high-risk-features)

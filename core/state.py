@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from .constants import (
-    DEFAULT_SHOT_DIR, SCREEN_INPUT_MAX_EVENTS_DEFAULT,
+    ACK_GATE_DEFAULT_OPS, DEFAULT_SHOT_DIR, SCREEN_INPUT_MAX_EVENTS_DEFAULT,
     SCREEN_INPUT_MAX_MINUTES_DEFAULT,
     DEFAULT_HOST, DEFAULT_PERMS, DEFAULT_PORT, EXPORT_FORMAT, EXPORT_VERSION,
     KEY_PREFIX, POLICY_DESTRUCTIVE, STATE_SCHEMA_VERSION, VALID_POLICIES,
@@ -110,6 +110,9 @@ def default_settings() -> dict:
         "screen_shot_dir": DEFAULT_SHOT_DIR,
         "screen_input_max_minutes": SCREEN_INPUT_MAX_MINUTES_DEFAULT,
         "screen_input_max_events": SCREEN_INPUT_MAX_EVENTS_DEFAULT,
+        # v2.9.5: ops an agent may make with an unanswered operator
+        # message / unacknowledged reminder before ops are refused (0=off)
+        "ack_gate_ops": ACK_GATE_DEFAULT_OPS,
     }
 
 

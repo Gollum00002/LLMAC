@@ -7,7 +7,7 @@ import os
 # Identity / protocol
 # ---------------------------------------------------------------------------
 
-LLMAC_VERSION = "2.9.4"
+LLMAC_VERSION = "2.9.5"
 KEY_PREFIX = "llmac_"
 STATE_SCHEMA_VERSION = 2
 EXPORT_FORMAT = "llmac-session-export"
@@ -92,6 +92,9 @@ SUDO_TIMEOUT_MAX_S = 600
 PROC_META_KEEP_HOURS = 24                  # finished proc dirs pruned after this
 SESSION_OPS_CAP = 500
 SESSION_NOTES_CAP = 100
+ACK_GATE_DEFAULT_OPS = 8   # v2.9.5: ops allowed with an unanswered message /
+                           # unacknowledged reminder before the host refuses
+                           # (0 disables; GUI setting "ack_gate_ops")
 SESSION_INBOX_CAP = 200   # v2.5.0 (ASK-001): user->agent inbox messages
                          # kept per agent, drop-oldest like notes
 OP_RING_CAP = 1000                     # v2.5.2 (ASK-010): op-log ring entries (host-wide)

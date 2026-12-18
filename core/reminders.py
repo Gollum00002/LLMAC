@@ -17,10 +17,10 @@ Design rules (each one is pinned by tests/test_v294_reminders.py):
   when an agent that needs reminding is active, and (b) by the GUI's 1 s
   poll so the thread updates promptly. A reminder is therefore delivered
   *on the agent's next operation* after it falls due, never pushed.
-* No pile-up. If the previous delivery of a reminder is still unread by
-  that agent, a due reminder is coalesced (the clock restarts, nothing is
-  added). An agent that is idle for three hours does not wake up to 18
-  copies of the same rule.
+* No pile-up. If the previous delivery of a reminder is still
+  UNACKNOWLEDGED by that agent (v2.9.5: acknowledged, not merely read), a
+  due reminder is coalesced (the clock restarts, nothing is added). An
+  agent that is idle for three hours does not wake up to 18 copies.
 * Scope is one agent or ``"*"`` (every agent session, including ones that
   first appear later). Each (reminder, agent) pair keeps its own clock.
 * ``repeat=False`` means "once per agent": it fires one time for each agent
@@ -41,7 +41,7 @@ import uuid
 REMINDER_MIN_S = 10                 # floor: a 1 s reminder is a flood
 REMINDER_MAX_S = 30 * 86400         # 30 days
 REMINDER_MAX_COUNT = 50
-REMINDER_TEXT_CAP = 3800            # inbox messages cap at 4000 incl. header
+REMINDER_TEXT_CAP = 3500            # + ~300-char header must fit the 4000 inbox cap
 ALL_AGENTS = "*"
 REMINDER_FILE = "reminders.json"
 REMINDER_TAG = "reminder"
@@ -71,18 +71,20 @@ def format_interval(seconds: float) -> str:
     return " ".join(parts)
 
 
-def render_message(rem: dict) -> str:
-    """The text that lands in the agent's inbox. The [REMINDER] header is
-    in the TEXT as well as the structured tag so an older client that
-    only prints text still shows it, and it says what the thing is:
-    a standing rule from the operator, not a new task."""
+def render_message(rem: dict, n: int = 1) -> str:
+    """The text that lands in the agent's inbox. The [REMINDER ...] header
+    is in the TEXT as well as the structured tag so an older client that
+    only prints text still shows it. It carries the delivery number (so
+    a repeat never looks byte-identical to the last one) and the exact
+    acknowledgement commands."""
     if rem.get("repeat", True):
         cadence = f"repeats every {format_interval(rem['interval_s'])}"
     else:
         cadence = "one-time"
-    head = (f"[REMINDER from the operator — standing instruction, "
-            f"{cadence}. Apply it to your current work and continue; "
-            f"this is not a new task.]")
+    head = (f"[REMINDER #{n} from the operator — standing instruction, "
+            f"{cadence}. NOT a new task. Acknowledge it: "
+            f"`python3 llmac.py session ack` (yes, following it) or "
+            f"`session ack --no --note \"why not\"`.]")
     return f"{head}\n{rem['text']}"
 
 
@@ -93,8 +95,9 @@ class ReminderRegistry:
         self._path = (os.path.join(data_dir, REMINDER_FILE)
                       if data_dir else None)
         self._items: list = []
-        # (reminder id, agent) -> inbox seq of its last delivery; memory
-        # only (sessions are memory-only too, so seqs restart with them).
+        # (reminder id, agent) -> (session uid, inbox seq) of its last
+        # delivery; memory only. The uid makes a `session reset` (seqs
+        # restart at 1) unable to alias an old delivery.
         self._pending: dict = {}
         self._load()
 
@@ -260,11 +263,13 @@ class ReminderRegistry:
         sess = sessions.get(agent)
         key = (rem["id"], agent)
         last = self._pending.get(key)
-        if last is not None and last > sess.inbox_seen:
+        if (last is not None and last[0] == sess.uid
+                and sess.reminder_unacked(last[1])):
             rem["coalesced"] += 1
             return False
-        msg = sess.add_inbox(render_message(rem), tag=REMINDER_TAG)
-        self._pending[key] = msg["seq"]
+        msg = sess.add_inbox(render_message(rem, rem["fired"] + 1),
+                             tag=REMINDER_TAG, rule=rem["text"])
+        self._pending[key] = (sess.uid, msg["seq"])
         rem["fired"] += 1
         rem["last_fired"] = self._clock()
         if events is not None:

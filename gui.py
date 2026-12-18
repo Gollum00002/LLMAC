@@ -52,10 +52,11 @@ from PyQt6.QtGui import (
 )
 
 from core.reminders import ALL_AGENTS, ReminderError, format_interval
+from core.transcript import ack_line
 from core.constants import (
     DEFAULT_DATA_DIR, DEFAULT_HOST, DEFAULT_PORT, LLMAC_VERSION,
     POLICY_AUTO, POLICY_DESTRUCTIVE, POLICY_STRICT, VALID_POLICIES,
-    DEFAULT_SHOT_DIR,
+    DEFAULT_SHOT_DIR, ACK_GATE_DEFAULT_OPS,
 )
 from core.state import (
     History, StateStore, export_session, import_session, key_fingerprint,
@@ -2813,12 +2814,33 @@ class HostWindow(QMainWindow):
         rbtns.addWidget(self.rem_del_btn)
         rbtns.addStretch(1)
         rv.addLayout(rbtns)
+        grow = QHBoxLayout()
+        grow.addWidget(QLabel("Enforce replies: refuse the agent's "
+                              "operations after"))
+        self.ack_gate_spin = QSpinBox()
+        self.ack_gate_spin.setRange(0, 1000)
+        self.ack_gate_spin.setSpecialValueText("off")
+        self.ack_gate_spin.setValue(
+            int(self.settings.get("ack_gate_ops", ACK_GATE_DEFAULT_OPS)))
+        self.ack_gate_spin.setToolTip(
+            "Ops the agent may make while it has an unanswered message "
+            "from you or an unacknowledged reminder. After that every "
+            "operation except inbox/note/ack/status is refused (HTTP 428) "
+            "until it replies. 0 = never refuse (text notices only).")
+        self.ack_gate_spin.valueChanged.connect(
+            lambda v: self._save_screen_setting("ack_gate_ops", v))
+        grow.addWidget(self.ack_gate_spin)
+        grow.addWidget(QLabel("unanswered operations"))
+        grow.addStretch(1)
+        rv.addLayout(grow)
         rhint = QLabel(
             "A reminder is delivered on the agent's next operation after "
-            "it falls due (it is never pushed), tagged REMINDER. If the "
-            "previous copy is still unread it is skipped, so an idle "
-            "agent never wakes to a pile. Only you can create or remove "
-            "reminders — agents have no route to them.")
+            "it falls due (it is never pushed), tagged REMINDER, and the "
+            "agent must acknowledge it (yes/no). While a copy is "
+            "unacknowledged it is not re-sent, so an idle agent never "
+            "wakes to a pile. Your chat messages must be answered with a "
+            "note. Only you can create or remove reminders — agents "
+            "have no route to them.")
         rhint.setProperty("muted", True)
         rhint.setWordWrap(True)
         rv.addWidget(rhint)
@@ -2968,11 +2990,17 @@ class HostWindow(QMainWindow):
             paras = "".join(
                 f"<p>{html.escape(p)}</p>"
                 for p in _split_thread_paragraphs(raw))
+            ack = ack_line(it)
+            ack_html = (f'<p style="color:#768390;">&#8627; '
+                        f"{html.escape(ack)}</p>" if ack else
+                        ('<p style="color:#f0b429;">&#8627; awaiting '
+                         "acknowledgement</p>"
+                         if it.get("tag") == "reminder" else ""))
             blocks.append(
                 '<div style="margin:0 0 10px 0;">'
                 f'<span style="color:#768390;">[{ts}]</span> '
                 f'<span style="color:{color}; font-weight:bold;">'
-                f"{html.escape(who)}</span>{paras}</div>")
+                f"{html.escape(who)}</span>{paras}{ack_html}</div>")
         render = "".join(blocks)
         if render == self._chat_last_render:
             return

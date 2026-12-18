@@ -66,7 +66,8 @@ class TestReminderCard(unittest.TestCase):
         self.t[0] += 10
         self.w._poll_chat()
         s = self.w.ctx.sessions.get("default")
-        self.assertEqual((s.unread_count(), s.unread_reminders()), (1, 1))
+        self.assertEqual((s.unread_count(), len(s.pending_reminders())),
+                         (0, 1))
         self.w._refresh_chat_thread()
         self.assertIn("REMINDER", self.w.chat_view.toPlainText())
         self.assertNotIn("YOU", self.w.chat_view.toPlainText())
@@ -79,10 +80,32 @@ class TestReminderCard(unittest.TestCase):
         self.assertEqual(self.w.rem_pause_btn.text(), "Resume")
         self.w._reminder_toggle()
         self.w._reminder_send_now()
-        self.assertEqual(self.w.ctx.sessions.get("default").unread_count(), 1)
+        self.assertEqual(
+            len(self.w.ctx.sessions.get("default").pending_reminders()), 1)
         self.w._reminder_remove()
         self.assertEqual(self.w.rem_list.count(), 0)
         self.assertEqual(self.w.ctx.reminders.snapshot(), [])
+
+    def test_thread_shows_awaiting_then_ack_verdict(self):
+        self.add("Only speak english", 10, 0)
+        self.t[0] += 10
+        self.w._poll_chat()
+        self.w._chat_agent = "default"
+        self.w._refresh_chat_thread()
+        self.assertIn("awaiting acknowledgement",
+                      self.w.chat_view.toPlainText())
+        self.w.ctx.sessions.get("default").ack("no", "task conflicts")
+        self.w._refresh_chat_thread()
+        txt = self.w.chat_view.toPlainText()
+        self.assertIn("NO — not following it — task conflicts", txt)
+        self.assertNotIn("awaiting acknowledgement", txt)
+
+    def test_gate_spinner_persists_to_live_settings(self):
+        self.assertEqual(self.w.ack_gate_spin.value(), 8)    # default
+        self.w.ack_gate_spin.setValue(3)
+        self.assertEqual(self.w.ctx.settings["ack_gate_ops"], 3)
+        self.w.ack_gate_spin.setValue(0)
+        self.assertEqual(self.w.ctx.settings["ack_gate_ops"], 0)
 
     def test_all_agents_target_needs_no_selection(self):
         self.w._chat_agent = None

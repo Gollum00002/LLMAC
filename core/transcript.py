@@ -36,6 +36,18 @@ def _who(item: dict, agent: str) -> str:
     return "YOU" if item.get("kind") == "message" else agent
 
 
+def ack_line(item: dict) -> str:
+    """v2.9.5: the agent's acknowledgement of a reminder, as one line
+    ('' when the item is not an acknowledged reminder)."""
+    a = item.get("ack")
+    if item.get("tag") != "reminder" or not isinstance(a, dict):
+        return ""
+    v = "YES — following it" if a.get("verdict") == "yes" \
+        else "NO — not following it"
+    note = (a.get("note") or "").strip()
+    return f"ack [{_stamp(a.get('ts'))}]: {v}" + (f" — {note}" if note else "")
+
+
 def _preamble(agent: str, items: list, generated_at: str) -> list:
     if items:
         first = items[0].get("ts") or "n/a"
@@ -60,6 +72,8 @@ def transcript_markdown(agent: str, items: list, generated_at: str) -> str:
     for it in items:
         out.append(f"**[{_stamp(it.get('ts'))}] {_who(it, agent)}:**")
         out.append((it.get("text") or "").rstrip())
+        if ack_line(it):
+            out.append(f"> {ack_line(it)}")
         out.append("")
     return "\n".join(out).rstrip() + "\n"
 
@@ -73,6 +87,8 @@ def transcript_plaintext(agent: str, items: list, generated_at: str) -> str:
         out.append(
             f"[{_stamp(it.get('ts'))}] {_who(it, agent)}: "
             f"{(it.get('text') or '').rstrip()}")
+        if ack_line(it):
+            out.append(f"    -> {ack_line(it)}")
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -97,7 +113,10 @@ def transcript_html(agent: str, items: list, generated_at: str) -> str:
             '<div style="margin:0 0 10px 0;">'
             f'<span style="color:#768390;">[{esc(_stamp(it.get("ts")))}]</span> '
             f'<b style="color:{color};">{esc(who)}</b> '
-            f'{esc((it.get("text") or "").rstrip())}</div>')
+            f'{esc((it.get("text") or "").rstrip())}'
+            + (f'<div style="color:#768390;">&#8627; '
+               f'{esc(ack_line(it))}</div>' if ack_line(it) else "")
+            + '</div>')
     parts.append("</body></html>")
     return "".join(parts)
 

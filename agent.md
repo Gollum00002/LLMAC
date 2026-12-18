@@ -377,18 +377,26 @@ by measured impact.
     steering works only if you let it steer you. `run` emits it per
     sub-command; long `--follow` streams show it when the command
     ends (the `message` event still lands live in `events`).
-16a. **Reminders are standing rules, not new tasks** (v2.9.4): the human
-    can schedule a note to be re-sent to you every N minutes. It arrives
-    through the same Inbox, so the usual trailer appears with the extra
-    words "(N REMINDER from the operator)", and `session inbox` prints the
-    line with a `[REMINDER]` flag and a header saying whether it repeats.
-    Read it, apply it to what you are doing right now (for example "use
-    web search when required", "only speak English"), and carry on. A
-    reminder needs no `session note` reply and does not change your task;
-    if one conflicts with the task you were given, say so in a note and
-    ask. They are re-sent only after you have read the previous copy, so
-    one unread reminder never turns into a pile. You cannot create,
-    change or silence them — there is no route for it, by design.
+16a. **Two obligations, two signatures** (v2.9.5): the trailer on your
+    results can carry two different blocks. They are not interchangeable.
+    * `####` bars + **HUMAN MESSAGE** = a person is talking to you. You
+      MUST read it (`session inbox`) and REPLY with `session note --text
+      "..."`. Reading alone does not discharge it: until you post a note
+      after reading, the block stays as **[REPLY OWED]**.
+    * `~~~~` bars + **[REMINDER — ACKNOWLEDGE]** = a standing rule the
+      operator wants re-applied. The rule text is printed right in the
+      block. Apply it to what you are doing, then acknowledge with ONE
+      cheap call: `session ack` (yes, I am following it) or `session ack
+      --no --note "why not"` (a `--no` needs a brief reason). It is not a
+      new task and needs no other reply. `--seq N` acknowledges just one.
+    Both block types say how many calls you have left. **The host enforces
+    this**: after the operator's grace limit (default 8 operations) with a
+    message unanswered or a reminder unacknowledged, every operation except
+    `session inbox/note/ack/status/log` and `info` is refused with HTTP 428
+    `reply_required` until you discharge it. (`session reset` is NOT an
+    escape: it is refused too.) Reminders are re-sent only after the
+    previous copy is acknowledged, and each repeat carries a delivery
+    number. You cannot create, change or silence reminders.
 17. **Batch rc is transport-only** (v2.5.0, closed decision): the
     batch rc says the REQUEST arrived — per-op failures print their
     full server context right in the results and the rc stays 0.

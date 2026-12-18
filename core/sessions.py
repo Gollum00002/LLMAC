@@ -17,6 +17,7 @@ direction. Both merge into the per-agent transcript the GUI renders.
 from __future__ import annotations
 
 import threading
+import uuid
 from datetime import datetime, timezone
 
 from .constants import (SESSION_INBOX_CAP, SESSION_NOTES_CAP,
@@ -38,6 +39,16 @@ def _synchronized(fn):
 class AgentSession:
     def __init__(self, agent: str):
         self.agent = agent
+        # v2.9.5: identity of THIS session object. `session reset` builds a
+        # new one with restarted seqs; anything remembering (uid, seq)
+        # can tell it from the old one.
+        self.uid = uuid.uuid4().hex
+        # v2.9.5: obligations. `replied_seq` = highest inbox seq the agent
+        # had READ when it last posted a note (a note is the reply);
+        # `owed_ops` = gated ops made since an obligation first appeared
+        # (drives the host-enforced gate; reset when nothing is owed).
+        self.replied_seq = 0
+        self.owed_ops = 0
         # M6: per-session lock (the registry lock only guards the map).
         self._lock = threading.RLock()
         self.started_at = _now()
@@ -93,7 +104,13 @@ class AgentSession:
             del self.execs[: len(self.execs) - 100]
 
     @_synchronized
-    def add_note(self, text: str) -> None:
+    def add_note(self, text: str, reply: bool = False) -> None:
+        """``reply=True`` only from the agent's own `session note` route:
+        a note the agent writes AFTER reading the inbox answers everything
+        it has read. Host-generated notes ([INPUT CONTROL] ...) never
+        count as a reply."""
+        if reply:
+            self.replied_seq = max(self.replied_seq, self.inbox_seen)
         if len(self.notes) >= SESSION_NOTES_CAP:
             del self.notes[: len(self.notes) - SESSION_NOTES_CAP + 1]
         self._note_seq += 1
@@ -112,7 +129,8 @@ class AgentSession:
     # ---- v2.5.0 (ASK-001): user->agent inbox --------------------------
 
     @_synchronized
-    def add_inbox(self, text: str, tag: str | None = None) -> dict:
+    def add_inbox(self, text: str, tag: str | None = None,
+                  rule: str | None = None) -> dict:
         """Store one human->agent message; returns the stored dict.
         v2.9.4: ``tag`` marks a host-generated message ("reminder");
         ordinary human messages carry no tag. (Not named ``kind`` — the
@@ -123,6 +141,8 @@ class AgentSession:
         msg = {"seq": self._inbox_seq, "ts": _now(), "text": text[:4000]}
         if tag:
             msg["tag"] = tag
+        if rule is not None:        # v2.9.5: the bare reminder text
+            msg["rule"] = rule[:600]
         self.inbox.append(msg)
         self.last_inbox_ts = msg["ts"]
         return msg
@@ -143,7 +163,52 @@ class AgentSession:
     def unread_count(self) -> int:
         # Counts every un-consumed send, including ones the cap already
         # dropped from the transcript — the next mark absorbs them.
-        return max(0, self._inbox_seq - self.inbox_seen)
+        # v2.9.5: HUMAN messages only. A reminder is not "read" — it is
+        # acknowledged — so it has its own count (pending_reminders).
+        return max(0, self._inbox_seq - self.inbox_seen
+                   - self.unread_reminders())
+
+    @_synchronized
+    def awaiting_reply(self) -> int:
+        """v2.9.5: human messages not yet answered (unread OR read but no
+        `session note` since). Reminders never count here."""
+        return sum(1 for m in self.inbox
+                   if m["seq"] > self.replied_seq and not m.get("tag"))
+
+    @_synchronized
+    def pending_reminders(self) -> list:
+        """v2.9.5: delivered reminders the agent has not acknowledged."""
+        return [m for m in self.inbox
+                if m.get("tag") == "reminder" and "ack" not in m]
+
+    @_synchronized
+    def reminder_unacked(self, seq: int) -> bool:
+        return any(m["seq"] == seq and "ack" not in m for m in self.inbox
+                   if m.get("tag") == "reminder")
+
+    @_synchronized
+    def ack(self, verdict: str, note: str = "", seq: int | None = None):
+        """Acknowledge pending reminders (all, or just `seq`). Returns the
+        list of acknowledged seqs, or None when `seq` names no pending
+        reminder."""
+        targets = [m for m in self.pending_reminders()
+                   if seq is None or m["seq"] == seq]
+        if seq is not None and not targets:
+            return None
+        ts = _now()
+        for m in targets:
+            m["ack"] = {"verdict": verdict, "note": note[:300], "ts": ts}
+        return [m["seq"] for m in targets]
+
+    @_synchronized
+    def bump_owed_ops(self) -> int:
+        """Count one gated op against an outstanding obligation."""
+        self.owed_ops += 1
+        return self.owed_ops
+
+    @_synchronized
+    def clear_owed_ops(self) -> None:
+        self.owed_ops = 0
 
     @_synchronized
     def unread_reminders(self) -> int:
@@ -179,6 +244,8 @@ class AgentSession:
             "recent_ops": self.ops[-15:],
             # v2.5.0 (ASK-001): inbox state — the unread banner data.
             "unread": self.unread_count(),
+            "owed_replies": self.awaiting_reply(),
+            "reminders_pending": len(self.pending_reminders()),
             "last_inbox_ts": self.last_inbox_ts,
         }
 
@@ -206,8 +273,8 @@ class SessionRegistry:
         with self._lock:
             self._sessions[agent] = AgentSession(agent)
 
-    def note(self, agent: str, text: str) -> None:
-        self.get(agent).add_note(text)
+    def note(self, agent: str, text: str, reply: bool = False) -> None:
+        self.get(agent).add_note(text, reply=reply)
 
     def digest(self, agent: str, all_notes: bool = False) -> dict:
         return self.get(agent).digest(all_notes=all_notes)
@@ -244,6 +311,8 @@ class SessionRegistry:
                 "op_count": len(s.ops),
                 "note_count": len(s.notes),
                 "unread": s.unread_count(),
+                "owed_replies": s.awaiting_reply(),
+                "reminders_pending": len(s.pending_reminders()),
                 "unseen_notes": s.unseen_notes(),
                 "last_inbox_ts": s.last_inbox_ts,
             } for s in self._sessions.values()]
