@@ -377,6 +377,18 @@ by measured impact.
     steering works only if you let it steer you. `run` emits it per
     sub-command; long `--follow` streams show it when the command
     ends (the `message` event still lands live in `events`).
+16a. **Reminders are standing rules, not new tasks** (v2.9.4): the human
+    can schedule a note to be re-sent to you every N minutes. It arrives
+    through the same Inbox, so the usual trailer appears with the extra
+    words "(N REMINDER from the operator)", and `session inbox` prints the
+    line with a `[REMINDER]` flag and a header saying whether it repeats.
+    Read it, apply it to what you are doing right now (for example "use
+    web search when required", "only speak English"), and carry on. A
+    reminder needs no `session note` reply and does not change your task;
+    if one conflicts with the task you were given, say so in a note and
+    ask. They are re-sent only after you have read the previous copy, so
+    one unread reminder never turns into a pile. You cannot create,
+    change or silence them — there is no route for it, by design.
 17. **Batch rc is transport-only** (v2.5.0, closed decision): the
     batch rc says the REQUEST arrived — per-op failures print their
     full server context right in the results and the rc stays 0.

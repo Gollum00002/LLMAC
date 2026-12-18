@@ -82,7 +82,7 @@ try:
     # elsewhere, but guarded here it keeps --version honest forever).
     from core.constants import LLMAC_VERSION as VERSION
 except ImportError:
-    VERSION = "2.9.3"   # standalone release-file fallback — keep in sync
+    VERSION = "2.9.4"   # standalone release-file fallback — keep in sync
 CONNECTIONS_FILE = os.path.join(
     os.path.expanduser("~"), ".llmac", "connections.json")
 # v2.8.3: TCP connect + TLS handshake deadline (seconds), independent of
@@ -352,10 +352,17 @@ class Client:
         except (TypeError, ValueError):
             n = None
         self.last_unread = n
+        # v2.9.4: how many of the unread are operator REMINDERS.
+        try:
+            r = int(resp.getheader("X-LLMAC-Unread-Reminders") or 0)
+        except (TypeError, ValueError):
+            r = 0
         if path.startswith("/session/inbox"):
             _INBOX["unread"] = 0        # reading it IS the acknowledgement
+            _INBOX["reminders"] = 0
         elif n is not None:
             _INBOX["unread"] = max(0, n)
+            _INBOX["reminders"] = max(0, min(r, n))
 
     def _attempt(self, method: str, path: str, body, headers: dict,
                  raw: bool = False, timeout: float = 30.0) -> tuple:
@@ -507,7 +514,7 @@ class Client:
 # Either way the text states the count: "N message(s) waiting to be
 # addressed in Inbox". Exempt: the inbox read itself.
 
-_INBOX = {"unread": 0, "injected": False}
+_INBOX = {"unread": 0, "injected": False, "reminders": 0}
 
 # v2.8: tap events recorded this process (see --tap). Surfaced after
 # each command by _call_with_inbox_notice and folded into JSON results
@@ -516,19 +523,31 @@ _INBOX = {"unread": 0, "injected": False}
 _TAP = {"events": []}
 
 
-def _inbox_text(n: int) -> str:
+def _inbox_text(n: int, r: int = 0) -> str:
     noun = "message" if n == 1 else "messages"
-    return f"{n} {noun} waiting to be addressed in Inbox"
+    base = f"{n} {noun} waiting to be addressed in Inbox"
+    if r:     # v2.9.4: say how many are operator reminders
+        base += f" ({r} REMINDER{'S' if r != 1 else ''} from the operator)"
+    return base
 
 
-def _inbox_howto() -> str:
-    return ("Stop the current work unit and run `python3 llmac.py session "
+def _inbox_howto(r: int = 0) -> str:
+    base = ("Stop the current work unit and run `python3 llmac.py session "
             "inbox` (read + clear; `--peek` looks without clearing), "
             "answer with `session note --text \"...\"`, then continue.")
+    if r:
+        base += (" Reminders are standing rules the operator wants "
+                 "re-applied to your current work: read them, follow them, "
+                 "and continue — they need no reply.")
+    return base
 
 
-def _inbox_field(n: int) -> dict:
-    return {"unread": n, "message": f"{_inbox_text(n)}. {_inbox_howto()}"}
+def _inbox_field(n: int, r: int = 0) -> dict:
+    out = {"unread": n,
+           "message": f"{_inbox_text(n, r)}. {_inbox_howto(r)}"}
+    if r:
+        out["reminders"] = r
+    return out
 
 
 def _with_inbox(obj):
@@ -539,7 +558,7 @@ def _with_inbox(obj):
     if n and isinstance(obj, dict) and "inbox_notice" not in obj:
         _INBOX["injected"] = True
         out = dict(obj)
-        out["inbox_notice"] = _inbox_field(n)
+        out["inbox_notice"] = _inbox_field(n, _INBOX.get("reminders", 0))
         return out
     return obj
 
@@ -552,6 +571,7 @@ def _call_with_inbox_notice(func, args) -> int:
     if func is cmd_run:        # run calls us per sub-command; no double
         return func(args)
     _INBOX["unread"] = 0
+    _INBOX["reminders"] = 0
     _INBOX["injected"] = False
     _TAP["events"] = []
     rc = func(args)
@@ -560,8 +580,9 @@ def _call_with_inbox_notice(func, args) -> int:
         try:
             sys.stdout.flush()
             bar = "-" * 62
-            print(f"\n{bar}\n[INBOX] {_inbox_text(n)}.\n"
-                  f"{_inbox_howto()}\n{bar}")
+            r = _INBOX.get("reminders", 0)
+            print(f"\n{bar}\n[INBOX] {_inbox_text(n, r)}.\n"
+                  f"{_inbox_howto(r)}\n{bar}")
             sys.stdout.flush()
         except (BrokenPipeError, ValueError):
             pass
@@ -2338,7 +2359,10 @@ def cmd_session(args) -> int:
         msgs = resp.get("messages", [])
         print(f"--- inbox: {len(msgs)} message(s)")
         for m in msgs:
-            print(f"[{m.get('seq')}] {m.get('ts')}  {m.get('text')}")
+            # v2.9.4: a reminder is flagged in the line itself, whatever
+            # the text says, so it cannot be mistaken for a new task.
+            tag = " [REMINDER]" if m.get("tag") == "reminder" else ""
+            print(f"[{m.get('seq')}]{tag} {m.get('ts')}  {m.get('text')}")
         print(f"--- unread: {resp.get('unread')} message(s)")
         return 0
     elif args.session_cmd == "log":

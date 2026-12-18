@@ -112,12 +112,17 @@ class AgentSession:
     # ---- v2.5.0 (ASK-001): user->agent inbox --------------------------
 
     @_synchronized
-    def add_inbox(self, text: str) -> dict:
-        """Store one human->agent message; returns the stored dict."""
+    def add_inbox(self, text: str, tag: str | None = None) -> dict:
+        """Store one human->agent message; returns the stored dict.
+        v2.9.4: ``tag`` marks a host-generated message ("reminder");
+        ordinary human messages carry no tag. (Not named ``kind`` — the
+        transcript merge already uses ``kind`` for note/message.)"""
         self._inbox_seq += 1
         if len(self.inbox) >= SESSION_INBOX_CAP:
             del self.inbox[: len(self.inbox) - SESSION_INBOX_CAP + 1]
         msg = {"seq": self._inbox_seq, "ts": _now(), "text": text[:4000]}
+        if tag:
+            msg["tag"] = tag
         self.inbox.append(msg)
         self.last_inbox_ts = msg["ts"]
         return msg
@@ -139,6 +144,14 @@ class AgentSession:
         # Counts every un-consumed send, including ones the cap already
         # dropped from the transcript — the next mark absorbs them.
         return max(0, self._inbox_seq - self.inbox_seen)
+
+    @_synchronized
+    def unread_reminders(self) -> int:
+        """v2.9.4: how many of the unread inbox messages are reminders
+        (counted from the retained list; a cap-dropped one is still in
+        unread_count but cannot be classified, so this never over-counts)."""
+        return sum(1 for m in self.inbox
+                   if m["seq"] > self.inbox_seen and m.get("tag") == "reminder")
 
     @_synchronized
     def digest(self, all_notes: bool = False) -> dict:
@@ -200,6 +213,11 @@ class SessionRegistry:
         return self.get(agent).digest(all_notes=all_notes)
 
     # ---- v2.5.0 (ASK-001/002): the human channel -----------------------
+
+    def names(self) -> list:
+        """v2.9.4: every known agent session name (reminder scoping)."""
+        with self._lock:
+            return list(self._sessions)
 
     def inbox(self, agent: str, text: str, events=None) -> dict:
         """Store a user->agent message. The GUI (in-process owner of the

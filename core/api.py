@@ -70,6 +70,7 @@ from .screen import (
     validate_format, validate_max_width, validate_shot_target,
     validate_text,
 )
+from .reminders import ReminderRegistry
 from .frames import (FrameRegistry, check_expected_frame, map_frame_coords,
                      then_frame)
 
@@ -344,6 +345,10 @@ class AppContext:
         self.history = history
         self.state_store = state_store
         self.log_callback = log_callback
+        # v2.9.4: operator reminders (human-only write path; persisted in
+        # the protected data dir). See core/reminders.py.
+        self.reminders = ReminderRegistry(
+            getattr(state_store, "data_dir", None))
         # v2.5.2 (ASK-010): server-side op-log retention — a bounded ring
         # of {seq, ts, agent, level, msg} for the WHOLE host; the SCOPING
         # happens at read time, by authentication (op_log_slice). Backs
@@ -799,8 +804,18 @@ def _stamp_unread(h, headers: dict) -> None:
     if not name:
         return
     try:
-        headers["X-LLMAC-Unread"] = str(
-            h.ctx.sessions.get(name).unread_count())
+        # v2.9.4: deliver any reminder that has fallen due BEFORE the
+        # count is read, so it rides this very response. Never allowed
+        # to break a response.
+        try:
+            h.ctx.reminders.tick(h.ctx.sessions, h.ctx.events)
+        except Exception:
+            pass
+        sess = h.ctx.sessions.get(name)
+        headers["X-LLMAC-Unread"] = str(sess.unread_count())
+        r = sess.unread_reminders()
+        if r:
+            headers["X-LLMAC-Unread-Reminders"] = str(r)
     except Exception:
         pass
 
@@ -2672,6 +2687,10 @@ def h_session_inbox(h, ctx: AppContext, agent: dict, p: dict) -> dict:
     if not isinstance(peek, bool):
         raise OpBlocked(400, {"error": "bad_field", "field": "peek",
                               "message": "peek must be a boolean."})
+    try:                       # v2.9.4: a due reminder is part of THIS read
+        ctx.reminders.tick(ctx.sessions, ctx.events)
+    except Exception:
+        pass
     out = ctx.sessions.read_inbox(agent["name"], mark=not peek)
     ctx.sessions.record(agent["name"], "inbox",
                         ("peek" if peek else "read")

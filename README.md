@@ -159,6 +159,9 @@ bytes do. That is why the audit step and this source repository exist.
 - `batch` (up to 64 ops in one round trip), `run`, `archive` get/put
 - Server-side session memory and an event stream
 - A human-to-agent **inbox**: messages you send ride along on every result
+- **Reminders**: standing notes you write once ("use web search when required",
+  "only speak English") are re-sent to the agent through its inbox after a
+  duration you pick, tagged REMINDER; set in the GUI Inbox tab, human-only
 - Optional raw shell `exec` and background processes, **off by default**
 - Optional **screen channel** (screenshots, OCR, input), see
   [SECURITY.md](SECURITY.md#optional-high-risk-features)

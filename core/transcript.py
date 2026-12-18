@@ -31,6 +31,8 @@ def _stamp(ts) -> str:
 
 
 def _who(item: dict, agent: str) -> str:
+    if item.get("tag") == "reminder":      # v2.9.4: host-generated, not typed
+        return "REMINDER"
     return "YOU" if item.get("kind") == "message" else agent
 
 
@@ -89,7 +91,8 @@ def transcript_html(agent: str, items: list, generated_at: str) -> str:
     parts.append("</ul>")
     for it in items:
         who = _who(it, agent)
-        color = "#6cb6ff" if who == "YOU" else "#4ade80"
+        color = {"YOU": "#6cb6ff",
+                 "REMINDER": "#f0b429"}.get(who, "#4ade80")
         parts.append(
             '<div style="margin:0 0 10px 0;">'
             f'<span style="color:#768390;">[{esc(_stamp(it.get("ts")))}]</span> '

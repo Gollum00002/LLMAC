@@ -1,5 +1,48 @@
 # CHANGES — v2 ("LLM Directory Bridge" → "LLMAC")
 
+## 2.9.4 — reminders: standing notes re-delivered through the Inbox
+
+Builds on 2.9.3. Client SHA-256 CHANGES (llmac.py) — republish / re-pin.
+Tests: `tests/test_v294_reminders.py` (33 pins) + `tests/test_v294_reminders_gui.py` (4 offscreen GUI pins, skipped without PyQt6). Full suite green: 875 tests.
+
+**Why.** On long tasks agents drift and forget standing rules ("use
+web search when required", "only speak English"). The human can now write
+such a note once, pick a duration, and have the host re-send it through the
+existing Inbox, tagged `reminder`.
+
+* New `core/reminders.py` (Qt-free) `ReminderRegistry`: text (multi-line, 3800
+  chars), interval (10 s .. 30 d), scope (one agent or all agents), repeat or
+  once-per-agent, pause/resume, send-now. Persisted atomically to
+  `<data_dir>/reminders.json` (protected tree); corrupt file kept as `.bad`.
+* **Delivery is lazy, no thread.** `tick()` runs on every authenticated
+  response (in `_stamp_unread`, before the count is read, and at the start of
+  `/session/inbox`) and on the GUI's 1 s poll. A due reminder therefore rides
+  the agent's NEXT operation; nothing is ever pushed.
+* **No pile-up.** If the previous copy of a reminder is still unread by that
+  agent the due reminder is coalesced (clock restarts, nothing added). Peeking
+  does not clear, so it still coalesces. An agent idle for hours sees one copy.
+* **Human-only.** No HTTP route creates, edits or removes reminders (pinned:
+  no route path contains "remind"; `/session/inbox` rejects a `tag`). The GUI
+  calls the registry in-process, like the human's chat messages.
+* Inbox messages gain an optional `tag` (not `kind`: the transcript merge
+  already uses `kind` for note/message). Text carries a `[REMINDER from the
+  operator — standing instruction, repeats every N. Apply it ... not a new
+  task.]` header so an older client still shows it.
+* New response header `X-LLMAC-Unread-Reminders`. Client notice becomes
+  "N message(s) waiting to be addressed in Inbox (R REMINDER(S) from the
+  operator)" plus a sentence that reminders need no reply; the JSON
+  `inbox_notice` gains `reminders`; `session inbox` flags `[REMINDER]`.
+  Plain-message notices are byte-identical to 2.9.3.
+* GUI: Inbox tab "Reminders" card (note box, every N seconds/minutes/hours,
+  selected/all agents, Repeat, live list with countdown, Pause/Resume, Send
+  now, Remove). Transcript, export (md/txt/html) label them REMINDER (amber),
+  never YOU.
+* agent.md rule 16a; README feature bullet. Era pins flipped to 2.9.4.
+
+Not done (deliberately): no headless way to add reminders (edit
+`reminders.json`, or add a `--reminder` flag later); agents cannot list their
+active reminders (a read-only `session reminders` would be a small follow-up).
+
 ## 2.9.3 — act-with-next-frame (8.2) + Spectacle off the GUI thread (H5)
 
 Builds on 2.9.2. Client SHA-256 CHANGES (llmac.py) — republish / re-pin.

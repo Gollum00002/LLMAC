@@ -51,6 +51,7 @@ from PyQt6.QtGui import (
     QImage,
 )
 
+from core.reminders import ALL_AGENTS, ReminderError, format_interval
 from core.constants import (
     DEFAULT_DATA_DIR, DEFAULT_HOST, DEFAULT_PORT, LLMAC_VERSION,
     POLICY_AUTO, POLICY_DESTRUCTIVE, POLICY_STRICT, VALID_POLICIES,
@@ -2757,6 +2758,73 @@ class HostWindow(QMainWindow):
         cv.addLayout(split)
         v.addWidget(ccard)
 
+        # == v2.9.4: Reminders card ==
+        rcard, rv = self._card(
+            "Reminders",
+            "standing notes re-sent to the agent through its inbox after "
+            "a set duration — for the rules it forgets on long tasks")
+        self.rem_text = QPlainTextEdit()
+        self.rem_text.setFixedHeight(84)
+        self.rem_text.setPlaceholderText(
+            "One or more rules, e.g.\n"
+            "Make sure to use webfetch/websearch when required\n"
+            "Only speak English")
+        rv.addWidget(self.rem_text)
+        ropts = QHBoxLayout()
+        ropts.addWidget(QLabel("Every"))
+        self.rem_amount = QSpinBox()
+        self.rem_amount.setRange(1, 9999)
+        self.rem_amount.setValue(10)
+        ropts.addWidget(self.rem_amount)
+        self.rem_unit = QComboBox()
+        self.rem_unit.addItems(["seconds", "minutes", "hours"])
+        self.rem_unit.setCurrentIndex(1)
+        ropts.addWidget(self.rem_unit)
+        self.rem_target = QComboBox()
+        self.rem_target.addItems(["Selected agent", "All agents"])
+        ropts.addWidget(self.rem_target)
+        self.rem_repeat = QCheckBox("Repeat")
+        self.rem_repeat.setChecked(True)
+        self.rem_repeat.setToolTip(
+            "Checked: re-sent every interval. Unchecked: sent once per "
+            "agent, after the interval.")
+        ropts.addWidget(self.rem_repeat)
+        ropts.addStretch(1)
+        self.rem_add_btn = QPushButton("Add reminder")
+        self.rem_add_btn.setProperty("variant", "primary")
+        self.rem_add_btn.clicked.connect(self._reminder_add)
+        ropts.addWidget(self.rem_add_btn)
+        rv.addLayout(ropts)
+        self.rem_list = QListWidget()
+        self.rem_list.setAlternatingRowColors(True)
+        self.rem_list.setMinimumHeight(110)
+        self.rem_list.currentItemChanged.connect(
+            lambda *_: self._reminder_buttons())
+        rv.addWidget(self.rem_list)
+        rbtns = QHBoxLayout()
+        self.rem_pause_btn = QPushButton("Pause")
+        self.rem_pause_btn.clicked.connect(self._reminder_toggle)
+        rbtns.addWidget(self.rem_pause_btn)
+        self.rem_now_btn = QPushButton("Send now")
+        self.rem_now_btn.clicked.connect(self._reminder_send_now)
+        rbtns.addWidget(self.rem_now_btn)
+        self.rem_del_btn = QPushButton("Remove")
+        self.rem_del_btn.clicked.connect(self._reminder_remove)
+        rbtns.addWidget(self.rem_del_btn)
+        rbtns.addStretch(1)
+        rv.addLayout(rbtns)
+        rhint = QLabel(
+            "A reminder is delivered on the agent's next operation after "
+            "it falls due (it is never pushed), tagged REMINDER. If the "
+            "previous copy is still unread it is skipped, so an idle "
+            "agent never wakes to a pile. Only you can create or remove "
+            "reminders — agents have no route to them.")
+        rhint.setProperty("muted", True)
+        rhint.setWordWrap(True)
+        rv.addWidget(rhint)
+        v.addWidget(rcard)
+        self._reminder_buttons()
+
         hint = QLabel(
             "Agents poll `session inbox` between work units; unread "
             "counts badge each session until the agent reads them. "
@@ -2778,6 +2846,12 @@ class HostWindow(QMainWindow):
         the human channel adds no HTTP surface."""
         if self.ctx is None:
             return
+        # v2.9.4: deliver due reminders and refresh the list (1 s cadence)
+        try:
+            self.ctx.reminders.tick(self.ctx.sessions, self.ctx.events)
+            self._refresh_reminder_list()
+        except Exception:
+            pass
         try:
             snap = self.ctx.sessions.agents_snapshot()
         except Exception:
@@ -2888,6 +2962,8 @@ class HostWindow(QMainWindow):
             who = ("YOU" if it.get("kind") == "message"
                    else self._chat_agent)
             color = "#6cb6ff" if who == "YOU" else "#4ade80"
+            if it.get("tag") == "reminder":     # v2.9.4: amber, not "YOU"
+                who, color = "REMINDER", "#f0b429"
             raw = (it.get("text") or "").rstrip()
             paras = "".join(
                 f"<p>{html.escape(p)}</p>"
@@ -3052,6 +3128,126 @@ class HostWindow(QMainWindow):
         self._chat_export_dir = os.path.dirname(os.path.abspath(path))
         self.statusBar().showMessage(
             f"Exported {len(self._chat_items)} entries -> {path}")
+
+    # ------------------------------------------------------------------
+    # v2.9.4 — reminders (in-process, like the human's chat messages)
+    # ------------------------------------------------------------------
+
+    def _reminder_add(self) -> None:
+        if self.ctx is None:
+            QMessageBox.information(
+                self, "Reminders", "Start the server first.")
+            return
+        scope = ALL_AGENTS
+        if self.rem_target.currentIndex() == 0:
+            if not self._chat_agent:
+                QMessageBox.information(
+                    self, "Reminders",
+                    "Select an agent on the left, or choose "
+                    "'All agents'.")
+                return
+            scope = self._chat_agent
+        mult = {"seconds": 1, "minutes": 60, "hours": 3600}[
+            self.rem_unit.currentText()]
+        try:
+            self.ctx.reminders.add(
+                self.rem_text.toPlainText(),
+                self.rem_amount.value() * mult,
+                agent=scope, repeat=self.rem_repeat.isChecked())
+        except ReminderError as exc:
+            QMessageBox.warning(self, "Reminders", str(exc))
+            return
+        self.rem_text.clear()
+        self._refresh_reminder_list()
+
+    def _reminder_selected_id(self):
+        it = self.rem_list.currentItem()
+        return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+    def _reminder_buttons(self) -> None:
+        rid = self._reminder_selected_id()
+        have = rid is not None
+        for b in (self.rem_pause_btn, self.rem_now_btn, self.rem_del_btn):
+            b.setEnabled(have)
+        paused = False
+        if have and self.ctx is not None:
+            paused = any(r["id"] == rid and r["status"] == "paused"
+                         for r in self.ctx.reminders.snapshot())
+        self.rem_pause_btn.setText("Resume" if paused else "Pause")
+
+    def _reminder_toggle(self) -> None:
+        rid = self._reminder_selected_id()
+        if rid is None or self.ctx is None:
+            return
+        paused = any(r["id"] == rid and r["status"] == "paused"
+                     for r in self.ctx.reminders.snapshot())
+        self.ctx.reminders.set_enabled(rid, paused)   # paused -> enable
+        self._refresh_reminder_list()
+
+    def _reminder_send_now(self) -> None:
+        rid = self._reminder_selected_id()
+        if rid is None or self.ctx is None:
+            return
+        n = self.ctx.reminders.fire_now(
+            rid, self.ctx.sessions, self.ctx.events)
+        self.statusBar().showMessage(
+            f"Reminder delivered to {n} agent(s)" if n else
+            "Nothing delivered (agent unknown, or the previous copy is "
+            "still unread)")
+        self._refresh_chat_thread()
+        self._poll_chat()
+
+    def _reminder_remove(self) -> None:
+        rid = self._reminder_selected_id()
+        if rid is None or self.ctx is None:
+            return
+        self.ctx.reminders.remove(rid)
+        self._refresh_reminder_list()
+
+    @staticmethod
+    def _reminder_line(r: dict) -> str:
+        scope = "All agents" if r["agent"] == ALL_AGENTS else r["agent"]
+        cad = (f"every {format_interval(r['interval_s'])}" if r["repeat"]
+               else f"once after {format_interval(r['interval_s'])}")
+        if r["status"] == "paused":
+            when = "PAUSED"
+        elif r["status"] == "done":
+            when = "done"
+        elif r["next_in"] is None:
+            when = "waiting for agent"
+        else:
+            when = f"next in {format_interval(r['next_in'])}"
+        first = r["text"].strip().splitlines()[0][:70]
+        return (f"[{scope}] {cad} · {when} · sent {r['fired']}×"
+                f"  —  {first}")
+
+    def _refresh_reminder_list(self) -> None:
+        if self.ctx is None:
+            return
+        snap = self.ctx.reminders.snapshot()
+        ids = [r["id"] for r in snap]
+        have = [self.rem_list.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.rem_list.count())]
+        if ids == have:                       # same rows: just retext
+            for i, r in enumerate(snap):
+                it = self.rem_list.item(i)
+                line = self._reminder_line(r)
+                if it.text() != line:
+                    it.setText(line)
+                it.setToolTip(r["text"])
+        else:
+            keep = self._reminder_selected_id()
+            self.rem_list.blockSignals(True)
+            self.rem_list.clear()
+            for r in snap:
+                it = QListWidgetItem(self._reminder_line(r))
+                it.setData(Qt.ItemDataRole.UserRole, r["id"])
+                it.setToolTip(r["text"])
+                self.rem_list.addItem(it)
+                if r["id"] == keep:
+                    self.rem_list.setCurrentItem(it)
+            self.rem_list.blockSignals(False)
+        self._reminder_buttons()
 
     def _send_chat_message(self) -> None:
         text = self.chat_input.text().strip()
